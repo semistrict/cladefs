@@ -19,8 +19,8 @@
 //! before, at the keys of none of what landed. A head names a writer's segments only between its
 //! commits, so that the log keeps a commit whole until the cell has it whole.
 
+use crate::Error;
 use crate::layout::{Chain, Footer, Fsync, Head};
-use crate::{Error, rules};
 use extent_frame::segment::{epoch_of, writer_of};
 use std::collections::VecDeque;
 
@@ -173,14 +173,14 @@ impl<T> Wal<T> {
     /// log's start is then the cell's last commit, which what it stamped again follows.
     ///
     /// Fails with [`Error::Diverged`], the log unchanged, if another writer's commits moved the
-    /// cell on (`wal_follows`): its last commit is neither one of the log's nor its start. An
-    /// empty log never diverges: taking a cell with one is how a host takes it, wherever it was.
+    /// cell on: its last commit is neither one of the log's nor its start. An empty log never
+    /// diverges: taking a cell with one is how a host takes it, wherever it was.
     pub fn rebase(&mut self, taken: &TakenCell) -> Result<Rebased<T>, Error> {
         let last = taken.last_commit;
         let heads = self.heads();
         let landed = match heads.iter().position(|&head| head == last) {
             Some(landed) => landed,
-            None if self.segments.is_empty() || !rules().wal_follows => 0,
+            None if self.segments.is_empty() => 0,
             None if self.covered_by_peer_wal(taken) => self.segments.len(),
             None => return Err(Error::Diverged),
         };

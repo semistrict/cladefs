@@ -1231,14 +1231,6 @@ fn ephemeral_cells_survive_crashes_and_migrations_with_disk_latency() {
     run_seed_profile_nvme(sim::SeedProfile::Ephemeral);
 }
 
-/// Positive case ported from `local_cell::sim`: with `Rules::ALL`, a restarted host holding a
-/// diverged local upload WAL refuses to open the cell until an operator drops the log, and then has
-/// it whole, with the newer commits.
-#[test]
-fn logs_put_after_takeovers() {
-    run_seed_profile(sim::SeedProfile::WalFollows);
-}
-
 /// The random runs of ephemeral cells do hand cells over, disturb it, and check them at their end:
 /// for months hardly one did, and all passed whatever became of a moved cell (board 19680).
 #[test]
@@ -1289,20 +1281,6 @@ fn a_copy_held_up_on_its_target_is_no_cell() {
     assert!(runs.is_some(), "{met} of {MOST} runs had a copy held up on its target");
 }
 
-/// Negative rule search ported from `local_cell::sim`: disabling `wal_follows` allows a stale local
-/// upload WAL on a restarted host to rebase past a diverged bucket head, losing or corrupting the
-/// newer writer's acknowledged state.
-#[test]
-fn logs_need_to_follow_needs_wal_follows() {
-    sim::rules::assert_rule_needed(
-        "wal_follows",
-        sim::SeedProfile::WalFollows,
-        bucket_cell::Rules { wal_follows: false, ..bucket_cell::Rules::ALL },
-        1,
-        20,
-    );
-}
-
 #[test]
 #[ignore = "measures the search of a rule named in its environment (board 14493)"]
 fn search_named_rule() {
@@ -1316,7 +1294,6 @@ fn search_named_rule() {
         "swarm" => sim::SeedProfile::Swarm,
         "plain" => sim::SeedProfile::Plain,
         "peer_wal" => sim::SeedProfile::PeerWal,
-        "wal_follows" => sim::SeedProfile::WalFollows,
         "collected" => sim::SeedProfile::Collected,
         "bases" => sim::SeedProfile::Bases,
         "gcs" => sim::SeedProfile::GcsSpaced,

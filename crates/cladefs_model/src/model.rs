@@ -7,7 +7,6 @@
 //! `VersionReader`s).
 
 use super::coverage_guards::{SimCellKind, SimCommit, SimFsync};
-use super::logs::Logs;
 use super::observer::{CellAbstractState, WalPhase};
 use extent_device::ExtentId;
 use std::collections::{BTreeMap, BTreeSet};
@@ -159,15 +158,6 @@ pub struct Settled {
     pub there: bool,
 }
 
-/// What a hand-over copies of its cell's files, whatever becomes of its source since.
-#[derive(Clone, Debug)]
-pub struct Moving {
-    /// Whether the destination's copy is a public base, as the source's was when it was copied.
-    pub public: Publicness,
-    /// The extents its log may hold commits of ([`Logs::of`]).
-    pub log: BTreeSet<ExtentId>,
-}
-
 /// Peer WAL lifecycle state tracked for `SimFsync::Wal` cells.
 #[derive(Clone, Debug)]
 pub struct WalModel<Incarnation> {
@@ -242,8 +232,10 @@ pub struct CellModel<Incarnation> {
     /// The tokens it was asked to be taken at, or placed: any that got no answer, or a refusal, may
     /// have landed, or land yet.
     pub takes_asked: BTreeSet<u64>,
-    /// While a hand-over of it isn't settled, so that the source has it, or the destination.
-    pub moving: Option<Moving>,
+    /// While a hand-over of it isn't settled, so that the source has it, or the destination: whether
+    /// the destination's copy is a public base, as the source's was when it was copied, whatever
+    /// becomes of its source since.
+    pub moving: Option<Publicness>,
     /// True if its host's daemon ended since a hand-over of it left its place unknown.
     pub crashed: bool,
     /// True from its closing with its host's disk in trouble, or the disk's going as it may be
@@ -299,16 +291,8 @@ pub struct CellModel<Incarnation> {
     /// they were.
     pub ordered_freed: BTreeMap<ExtentId, BlockSpec>,
     /// Extents that were `unsure` until a read of the owner told: so on that host, until the cell
-    /// moves, its host dies, or [`Self::promote_all_to_cold`] finds them so for good.
+    /// moves, its host dies, or [`Self::promote_all_to_cold`] has them so for good.
     pub settled: BTreeMap<ExtentId, Settled>,
-    /// What a read settled last of each extent, there or not, whatever became of it since.
-    pub last_settled: BTreeMap<ExtentId, bool>,
-    /// What its hosts' logs and its Peer WAL may hold that the bucket lacks, and may bring back
-    /// whatever the hosts between read.
-    pub logs: Logs,
-    /// True once a commit that changed the cell was told on its owner, or on the one that handed it
-    /// over to it, since that took it: in the bucket, it ends every other host's log.
-    pub changed_by_owner: bool,
     /// Extents whose write or free was interrupted by error, crash, forced takeover, or rival race:
     /// allowed to read either exact `BlockSpec::bytes()` or `ENOENT`, NEVER corrupted bytes.
     pub unsure: BTreeMap<ExtentId, BlockSpec>,
@@ -397,9 +381,6 @@ impl<Incarnation> CellModel<Incarnation> {
             ordered_pending: BTreeMap::new(),
             ordered_freed: BTreeMap::new(),
             settled: BTreeMap::new(),
-            last_settled: BTreeMap::new(),
-            logs: Logs::new(owner),
-            changed_by_owner: false,
             unsure: BTreeMap::new(),
             wal,
             versions: Vec::new(),
@@ -520,19 +501,15 @@ impl<Incarnation> CellModel<Incarnation> {
     pub fn write_acknowledged(&mut self, extent: ExtentId, spec: BlockSpec, commit: SimCommit) {
         self.next_seq = self.next_seq.max(extent.sequence + 1);
         self.uncommitted = false;
-        self.committed(extent);
         if commit == SimCommit::Ordered && self.wal_may_be_dropped() {
             self.unsure.insert(extent, spec);
             return;
         }
-        self.changed_by_owner = true;
         self.unsure.remove(&extent);
         // Its sequence was another's perhaps, which a crash or a refused commit left unmade.
         self.settled.remove(&extent);
-        self.last_settled.remove(&extent);
         match commit {
             SimCommit::Uploaded => {
-                self.logs.uploaded(self.owner, extent);
                 self.freed.remove(&extent);
                 self.ordered_freed.remove(&extent);
                 self.wal_freed.remove(&extent);
@@ -557,16 +534,13 @@ impl<Incarnation> CellModel<Incarnation> {
             self.free_interrupted(extent);
             return;
         }
-        self.committed(extent);
         // One freed before changes nothing.
         let held = self.must_read_extents(true).remove(&extent);
-        self.changed_by_owner |= held.is_some();
         self.wal_durable.remove(&extent);
         self.ordered_pending.remove(&extent);
         self.settled.remove(&extent);
         match commit {
             SimCommit::Uploaded => {
-                self.logs.uploaded(self.owner, extent);
                 self.durable.remove(&extent);
                 self.unsure.remove(&extent);
                 self.freed.insert(extent);
@@ -578,7 +552,6 @@ impl<Incarnation> CellModel<Incarnation> {
 
     /// The free of `extent` failed, or its commit did: it may have landed all the same.
     pub fn free_interrupted(&mut self, extent: ExtentId) {
-        self.committed(extent);
         let held = [&mut self.durable, &mut self.wal_durable, &mut self.ordered_pending]
             .map(|extents| extents.remove(&extent));
         let settled = self.settled.remove(&extent).map(|settled| settled.spec);
@@ -587,59 +560,38 @@ impl<Incarnation> CellModel<Incarnation> {
         }
     }
 
-    /// A commit that wrote or freed `extent` may have landed on its owner.
-    fn committed(&mut self, extent: ExtentId) {
-        self.logs.committed(self.owner, extent, self.is_wal());
-    }
-
     /// Settles `unsure` extents by what the live owner read. That proves an extent present or
-    /// absent on that host, NOT that the cold bucket has it so, nor that no other host's log says
-    /// otherwise: later reads on this host check it, a crash that loses the disk before the upload
-    /// or a move demotes it back to `unsure`, and an upload seals it only once no other host's log
-    /// may hold a commit of it.
-    /// Whether any reads otherwise than when it was settled last: a log left went on.
-    pub fn settle(&mut self, present: Vec<(ExtentId, BlockSpec)>, absent: Vec<ExtentId>) -> bool {
+    /// absent on that host, NOT that the cold bucket has it so: later reads on this host check it, a
+    /// crash before the upload or a move demotes it back to `unsure`, and an upload seals it.
+    pub fn settle(&mut self, present: Vec<(ExtentId, BlockSpec)>, absent: Vec<ExtentId>) {
         if self.wal_may_be_dropped() || self.uncommitted {
-            return false;
+            return;
         }
-        let mut turned = false;
         let present = present.into_iter().map(|(extent, _)| (extent, true));
         for (extent, there) in present.chain(absent.into_iter().map(|extent| (extent, false))) {
             if let Some(spec) = self.unsure.remove(&extent) {
                 self.settled.insert(extent, Settled { spec, there });
-                turned |= self.last_settled.insert(extent, there).is_some_and(|last| last != there);
             }
         }
-        turned
     }
 
     /// Promote all `ordered_pending` and `wal_durable` extents to cold-storage `durable`
-    /// (after `Commit::Uploaded`, `SyncCell` or `MakeVersion`), and with them what reads settled, but
-    /// for what a host the cell left may bring back from its log yet. Whether anything a read
-    /// settled is so for good now.
+    /// (after `Commit::Uploaded`, `SyncCell` or `MakeVersion`), and with them what reads settled: the
+    /// bucket has all its owner has, and no other host has a commit that it lacks. Whether anything
+    /// a read settled is so for good now.
     pub fn promote_all_to_cold(&mut self) -> bool {
         self.head_durable = true;
         let mut written = std::mem::take(&mut self.wal_durable);
         written.append(&mut self.ordered_pending);
         let mut freed = std::mem::take(&mut self.wal_freed);
         freed.append(&mut self.ordered_freed);
-        if std::mem::take(&mut self.changed_by_owner) {
-            self.logs.end_all_but(self.owner);
-        }
         let settled = std::mem::take(&mut self.settled);
-        let before = settled.len();
+        let sealed = !settled.is_empty();
         for (extent, settled) in settled {
             match settled.there {
-                _ if self.logs.left(self.owner, extent) => {
-                    self.settled.insert(extent, settled).map(drop)
-                }
-                true => written.insert(extent, settled.spec).map(drop),
-                false => freed.insert(extent, settled.spec).map(drop),
+                true => written.insert(extent, settled.spec),
+                false => freed.insert(extent, settled.spec),
             };
-        }
-        let sealed = self.settled.len() < before;
-        for extent in written.keys().chain(freed.keys()) {
-            self.logs.uploaded(self.owner, *extent);
         }
         for (extent, spec) in written {
             self.freed.remove(&extent);
@@ -690,16 +642,12 @@ impl<Incarnation> CellModel<Incarnation> {
     pub fn taken(&mut self, owner: u8, token: u64, force_drop_wal: bool) {
         if force_drop_wal {
             self.wal_dropped();
-            self.logs.taken_without_wal(owner);
-        } else {
-            self.logs.taken(owner);
         }
         if self.owner != owner {
             self.stale_tokens.push(self.token);
             self.moves = self.moves.saturating_add(1);
             self.demote_ordered_to_unsure();
             self.owner_files_left();
-            self.changed_by_owner = false;
         }
         self.capacity_told &= self.owner == owner && !self.needs_reopen;
         self.owner = owner;
@@ -725,7 +673,7 @@ impl<Incarnation> CellModel<Incarnation> {
 
     /// A hand-over of it is asked for.
     pub fn begins_to_move(&mut self) {
-        self.moving = Some(Moving { public: self.public(), log: self.logs.of(self.owner) });
+        self.moving = Some(self.public());
     }
 
     /// The cell's drop from its host ended without a sure outcome: its local files may be gone.
@@ -772,11 +720,10 @@ impl<Incarnation> CellModel<Incarnation> {
         self.moves_as_either(Publicness::No);
     }
 
-    /// `host` has no copy of the cell from before now, neither its log nor its public base's marker:
-    /// what it has, if any, was made since.
+    /// `host` has no copy of the cell from before now, nor its public base's marker: what it has, if
+    /// any, was made since.
     pub fn copy_gone(&mut self, host: u8) {
         self.public_on.remove(&host);
-        self.logs.dropped(host);
     }
 
     /// The files of `host`'s copy may be gone, each for itself.
@@ -792,8 +739,8 @@ impl<Incarnation> CellModel<Incarnation> {
     /// Its owner's copy, `before` until now, may be a public base or not from now on: a hand-over
     /// under way may copy it as it was, or as it is.
     fn moves_as_either(&mut self, before: Publicness) {
-        if let Some(moving) = self.moving.as_mut().filter(|moving| moving.public == before) {
-            moving.public = Publicness::Maybe;
+        if let Some(copied) = self.moving.as_mut().filter(|copied| **copied == before) {
+            *copied = Publicness::Maybe;
         }
     }
 
@@ -832,9 +779,6 @@ impl<Incarnation> CellModel<Incarnation> {
 
     /// The commit of `written` ended without a sure outcome.
     pub fn maybe_written(&mut self, written: Vec<(ExtentId, BlockSpec)>) {
-        for (extent, _) in &written {
-            self.committed(*extent);
-        }
         self.unsure.extend(written);
     }
 
@@ -862,14 +806,13 @@ impl<Incarnation> CellModel<Incarnation> {
     pub fn handed_over(&mut self, host: u8, token: u64, ended: bool) {
         self.stale_tokens.push(self.token);
         self.copy_gone(host);
-        // Its marker is one of the files, and so is its log. Whether the copy came before its host's
-        // daemon ended, and so went with it, or after isn't known.
-        let Moving { public, log } = self.moving.take().expect("a cell handed over was moving");
+        // Its marker is one of the files. Whether the copy came before its host's daemon ended, and
+        // so went with it, or after isn't known.
+        let public = self.moving.take().expect("a cell handed over was moving");
         let public = if ended { public.doubted() } else { public };
         if public != Publicness::No {
             self.public_on.insert(host, public);
         }
-        self.logs.handed(host, log);
         self.owner = host;
         self.fenced(token);
         self.moves = self.moves.saturating_add(1);
@@ -900,7 +843,6 @@ impl<Incarnation> CellModel<Incarnation> {
         self.needs_reopen = ended;
         self.files_gone = ended;
         if ended {
-            self.changed_by_owner = false;
             self.capacity_told = false;
             self.demote_ordered_to_unsure();
             self.owner_files_left();
@@ -909,12 +851,8 @@ impl<Incarnation> CellModel<Incarnation> {
 
     /// The ephemeral cell was handed over to `host`, whose incarnation is `incarnation`: whole.
     pub fn ephemeral_handed_over(&mut self, host: u8, incarnation: u64) {
-        // Its source has it no more, and no host takes it.
-        let moving = self.moving.take();
-        let log = moving.map_or_else(|| self.logs.of(self.owner), |moving| moving.log);
-        self.logs.handed(host, log);
+        self.moving = None;
         self.owner = host;
-        self.logs.end_all_but(host);
         self.moves = self.moves.saturating_add(1);
         // What its source lost since, crashing, the copy has.
         (self.crashed, self.closing_refused, self.needs_reopen) = (false, false, false);
@@ -949,8 +887,6 @@ impl<Incarnation> CellModel<Incarnation> {
     /// Version `id` was made of all it holds, uploaded, and the last `keep` were kept, if not 0.
     /// Whether anything a read settled is so for good now.
     pub fn version_made(&mut self, id: u64, keep: u8) -> bool {
-        // A version is a commit of its own, whether the guest changed anything or not.
-        self.changed_by_owner = true;
         let sealed = self.promote_all_to_cold();
         let made = VersionSnapshot { keeps: window(keep), ..self.snapshot_version(id) };
         self.versions.push(made);
@@ -1069,9 +1005,6 @@ impl<Incarnation> CellModel<Incarnation> {
     /// Peer WAL guarantees survival across single-host crash + local NVMe loss!
     pub fn demote_ordered_to_unsure(&mut self) {
         self.at_rest = false;
-        if !self.is_wal() {
-            self.changed_by_owner = false;
-        }
         self.unsure.append(&mut self.ordered_pending);
         let settled = std::mem::take(&mut self.settled).into_iter();
         for (extent, spec) in settled
@@ -1087,7 +1020,6 @@ impl<Incarnation> CellModel<Incarnation> {
     /// `DeclareWalLost`, `TakeCell(force_drop_wal: true)`, or when testing disabled WAL rules).
     pub fn demote_wal_to_unsure(&mut self) {
         self.at_rest = false;
-        self.changed_by_owner = false;
         self.unsure.append(&mut self.wal_durable);
         for (extent, spec) in std::mem::take(&mut self.wal_freed) {
             self.durable.remove(&extent);
@@ -1109,7 +1041,6 @@ impl<Incarnation> CellModel<Incarnation> {
             extents.retain(|extent, _| extent.cell != cell);
         }
         self.settled.retain(|extent, _| extent.cell != cell);
-        self.logs.forget_extents_of(cell);
         for version in &mut self.versions {
             version.durable.retain(|extent, _| extent.cell != cell);
             version.unsure.retain(|extent, _| extent.cell != cell);

@@ -454,7 +454,6 @@ impl ExecCtx {
             return Take::No;
         };
         let Ok(mut cli) = self.connect_on_manager(dst).await else { return Take::No };
-        self.note_peer_wal(idx).await;
         self.model.cells[idx].takes_asked.insert(token);
         let taking = taking(&self.model.cells[idx], token, false);
         match self.ask(cli.create_cell(taking)).await {

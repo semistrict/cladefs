@@ -25,7 +25,7 @@ use cladefs_model::ops::{
     Beside, DiskGovAction, During, HandoverAction, NetFaultKind, PEERS_BY_NAME, PressureAction,
     StaleAsk, WriteSize,
 };
-use cladefs_model::{CellModel, ClusterModel, Op, Schedule, SeedProfile, corpus, tape};
+use cladefs_model::{CellModel, ClusterModel, Op, SeedProfile, corpus, tape};
 use extent_device::ExtentId;
 use falsim_test::{ClusterSpecFile, Coverage, DiskFaults, Explore, Suite, sdk, sim};
 use model_wal_trace::{
@@ -719,29 +719,6 @@ fn parse_hosts() -> Result<Vec<(String, Ipv4Addr)>> {
     Ok(hosts)
 }
 
-// ---------------------------------------------------------------------------
-// WalFollows exact witness (mirrors `crates/cladefs/tests/sim/rules.rs`)
-// ---------------------------------------------------------------------------
-
-#[derive(Default)]
-struct WalFollowsWitness {
-    owner_a: Option<u8>,
-    /// True once host A recorded an un-uploaded local `Ordered` commit (free under bucket blackout
-    /// or local write) before a disk-preserving crash.
-    local_wal_dirty_on_a: bool,
-    crashed_a_with_disk: bool,
-    owner_b: Option<u8>,
-    read_on_b: bool,
-    uploaded_on_b: bool,
-    restarted_a: bool,
-    taken_back_on_a: bool,
-    /// Non-`None` strictly during the designated post-take-back `Op::GuestReadVerify` on host A
-    /// (never during `heal_and_verify_all`), so shrinking must preserve every witness precondition.
-    designated_extents: Option<BTreeSet<ExtentId>>,
-    verified_on_a: bool,
-    finished: bool,
-}
-
 fn is_ok(resp: &Value) -> bool {
     resp.get("ok").and_then(Value::as_bool) == Some(true)
 }
@@ -966,7 +943,6 @@ struct VmExecutor {
     /// Final verification has begun: what it does itself says nothing of what the steps reach.
     healed: bool,
     plan_seq: u64,
-    wal_follows_witness: Option<WalFollowsWitness>,
     trace_collector: Option<PeerWalTraceCollector>,
     trace_start_idx: usize,
     initial_boots: Vec<(u8, u64)>,
@@ -982,7 +958,7 @@ struct VmExecutor {
 }
 
 impl VmExecutor {
-    fn new(hosts: Vec<(String, Ipv4Addr)>, track_wal_follows: bool, nemesis: bool) -> Self {
+    fn new(hosts: Vec<(String, Ipv4Addr)>, nemesis: bool) -> Self {
         let host_count = u8::try_from(hosts.len()).expect("host count fits u8");
         let buggify = env::var("MODEL_BUGGIFY").ok().as_deref() != Some("0");
         let jbod = env::var("MODEL_JBOD").ok().as_deref() == Some("1");
@@ -1031,7 +1007,6 @@ impl VmExecutor {
             told_deleted: BTreeSet::new(),
             healed: false,
             plan_seq: 1,
-            wal_follows_witness: track_wal_follows.then(WalFollowsWitness::default),
             trace_collector: None,
             trace_start_idx: 0,
             initial_boots: Vec::new(),
@@ -1672,9 +1647,8 @@ impl VmExecutor {
 
     /// Ensures cell `idx` can be opened on its current owner, mirroring MadSim's
     /// `ExecCtx::open_guest_on_cell`: when `PlaceCell` left the cell on an old local copy
-    /// (`on_left_copy`) and `OpenCell` returns `ESTALE` (because `Wal::rebase` detected
-    /// divergence under `wal_follows`), drops the stale local copy, re-takes from the bucket,
-    /// and re-opens cleanly.
+    /// (`on_left_copy`) and `OpenCell` returns `ESTALE`, drops the stale local copy, re-takes from
+    /// the bucket, and re-opens cleanly.
     fn ensure_open_on_cell(
         &mut self,
         idx: usize,
@@ -1775,11 +1749,7 @@ impl VmExecutor {
         };
         let before = target_cell.map(|i| self.model.cells[i].abstract_state());
 
-        let outcome = if self.wal_follows_witness.is_some() {
-            self.step_with_wal_follows_witness(op, target_cell)?
-        } else {
-            self.dispatch_op(op, target_cell)?
-        };
+        let outcome = self.dispatch_op(op, target_cell)?;
 
         let after =
             target_cell.and_then(|i| self.model.cells.get(i)).map(CellModel::abstract_state);
@@ -1812,148 +1782,6 @@ impl VmExecutor {
         }
         if !matches!(op, Op::HandoverCell { .. }) {
             self.maybe_end_late_plan()?;
-        }
-        Ok(outcome)
-    }
-
-    fn step_with_wal_follows_witness(
-        &mut self,
-        op: Op,
-        target_cell: Option<usize>,
-    ) -> Result<Outcome> {
-        let finished = self.wal_follows_witness.as_ref().is_none_or(|w| w.finished);
-        if finished {
-            return self.dispatch_op(op, target_cell);
-        }
-        let is_read = matches!(op, Op::GuestReadVerify { .. });
-        let ready_for_designated = self.wal_follows_witness.as_ref().is_some_and(|w| {
-            w.owner_a.is_some()
-                && w.local_wal_dirty_on_a
-                && w.crashed_a_with_disk
-                && w.read_on_b
-                && w.uploaded_on_b
-                && w.restarted_a
-                && w.taken_back_on_a
-        });
-        let owner_a = self.wal_follows_witness.as_ref().and_then(|w| w.owner_a);
-        if is_read && ready_for_designated {
-            let expected_extents: BTreeSet<ExtentId> = self
-                .model
-                .cells
-                .first()
-                .map(|c| c.must_read_extents(true).into_keys().collect())
-                .unwrap_or_default();
-            if let (Some(a), Some(cell)) = (owner_a, self.model.cells.first())
-                && cell.owner == a
-                && self.fault_free(a)
-                && !expected_extents.is_empty()
-            {
-                if let Some(w) = self.wal_follows_witness.as_mut() {
-                    w.designated_extents = Some(expected_extents);
-                    w.finished = true;
-                }
-                let res = self.dispatch_op(op, target_cell);
-                if let Some(w) = self.wal_follows_witness.as_mut() {
-                    w.designated_extents = None;
-                }
-                let outcome = res?;
-                if outcome == Outcome::Done {
-                    if let Some(w) = self.wal_follows_witness.as_mut() {
-                        w.verified_on_a = true;
-                    }
-                    sdk::sometimes!(true, "wal-follows-witness-verified");
-                }
-                return Ok(outcome);
-            }
-        }
-        let blackholed_before = self.bucket_fault == BucketFaultLevel::BlackHole;
-        let outcome = self.dispatch_op(op, target_cell)?;
-        if !matches!(outcome, Outcome::Done | Outcome::Committed { .. }) {
-            // Do not disarm the witness when an unrelated/intermediate op fails or skips (e.g.
-            // an upload attempt on host A's stale copy before the final GuestReadVerify).
-            return Ok(outcome);
-        }
-        match op {
-            Op::GuestFreeCommit { commit: SimCommit::Ordered, .. } => {
-                if self.wal_follows_witness.as_ref().is_some_and(|w| !w.crashed_a_with_disk)
-                    && blackholed_before
-                    && let Some(cell) = self.model.cells.first()
-                    && !cell.ordered_freed.is_empty()
-                {
-                    let a = cell.owner;
-                    if let Some(w) = self.wal_follows_witness.as_mut() {
-                        w.owner_a = Some(a);
-                        w.local_wal_dirty_on_a = true;
-                    }
-                }
-            }
-            Op::GuestWriteCommit { commit: SimCommit::Ordered, .. } => {
-                if self.wal_follows_witness.as_ref().is_some_and(|w| !w.crashed_a_with_disk)
-                    && let Some(cell) = self.model.cells.first()
-                    && !cell.ordered_pending.is_empty()
-                {
-                    let a = cell.owner;
-                    if let Some(w) = self.wal_follows_witness.as_mut() {
-                        w.owner_a = Some(a);
-                        w.local_wal_dirty_on_a = true;
-                    }
-                }
-            }
-            Op::CrashHost { host, lose_disk, .. } => {
-                let crashed_host = self.pick_host(host);
-                if let Some(w) = self.wal_follows_witness.as_mut()
-                    && w.local_wal_dirty_on_a
-                    && w.owner_a == Some(crashed_host)
-                    && !lose_disk
-                {
-                    w.crashed_a_with_disk = true;
-                }
-            }
-            Op::GuestReadVerify { .. } => {
-                if let Some(cell) = self.model.cells.first() {
-                    let cur_owner = cell.owner;
-                    let fault_free = self.fault_free(cur_owner);
-                    if let Some(w) = self.wal_follows_witness.as_mut()
-                        && w.crashed_a_with_disk
-                        && !w.read_on_b
-                        && w.owner_a.is_some_and(|a| cur_owner != a)
-                        && fault_free
-                    {
-                        w.owner_b = Some(cur_owner);
-                        w.read_on_b = true;
-                    }
-                }
-            }
-            Op::GuestWriteCommit { commit: SimCommit::Uploaded, .. } => {
-                if let Some(cell) = self.model.cells.first() {
-                    let cur_owner = cell.owner;
-                    if let Some(w) = self.wal_follows_witness.as_mut()
-                        && w.read_on_b
-                        && w.owner_b == Some(cur_owner)
-                    {
-                        w.uploaded_on_b = true;
-                    }
-                }
-            }
-            Op::RestartHost { host } => {
-                let restarted = self.pick_host(host);
-                if let Some(w) = self.wal_follows_witness.as_mut()
-                    && w.uploaded_on_b
-                    && w.owner_a == Some(restarted)
-                {
-                    w.restarted_a = true;
-                }
-            }
-            Op::TakeCell { target_host, .. } => {
-                let dst = self.pick_host(target_host);
-                if let Some(w) = self.wal_follows_witness.as_mut()
-                    && w.restarted_a
-                    && w.owner_a == Some(dst)
-                {
-                    w.taken_back_on_a = true;
-                }
-            }
-            _ => {}
         }
         Ok(outcome)
     }
@@ -2413,9 +2241,6 @@ impl VmExecutor {
             let c = &mut self.model.cells[idx];
             if c.promote_all_to_cold() {
                 self.report.milestone("settled_by_a_sync");
-            }
-            if !c.settled.is_empty() {
-                self.report.milestone("synced_beside_a_left_log");
             }
             c.head_durable = true;
             Ok(Outcome::Done)
@@ -3692,14 +3517,9 @@ impl VmExecutor {
             }
         }
 
-        let designated_wal_follows =
-            self.wal_follows_witness.as_ref().and_then(|w| w.designated_extents.as_ref());
-
         for (&ext, spec) in &expected {
             let item = by_ext.get(&ext).copied().context("missing expected extent result")?;
             let status = item.get("status").and_then(Value::as_str).unwrap_or("err");
-            let is_wal_follows_target =
-                designated_wal_follows.is_some_and(|set| set.contains(&ext));
             match status {
                 "ok" => {
                     let hex = item.get("data_hex").and_then(Value::as_str).unwrap_or("");
@@ -3714,21 +3534,10 @@ impl VmExecutor {
                         want.len()
                     );
                     ensure!(matches, "CORRUPT extent bytes on cell {cell_id} extent {ext:?}");
-                    if is_wal_follows_target {
-                        sdk::always!(true, "wal-follows-lost-durable-extent");
-                    } else {
-                        sdk::always!(true, "lost-durable-extent");
-                    }
+                    sdk::always!(true, "lost-durable-extent");
                 }
                 "enoent" => {
                     if fault_free {
-                        if is_wal_follows_target {
-                            let msg = format!(
-                                "WAL_FOLLOWS WITNESS LOST DURABLE EXTENT on cell {cell_id} extent {ext:?}: Errno(ENOENT)"
-                            );
-                            sdk::always!(false, "wal-follows-lost-durable-extent", "{msg}");
-                            bail!("{msg}");
-                        }
                         let msg = format!(
                             "LOST DURABLE EXTENT on cell {cell_id} extent {ext:?}: Errno(ENOENT)"
                         );
@@ -3816,9 +3625,7 @@ impl VmExecutor {
         }
 
         if fault_free && self.model.cells[idx].head_durable {
-            if self.model.cells[idx].settle(settled_present, settled_absent) {
-                self.report.milestone("left_log_went_on");
-            }
+            self.model.cells[idx].settle(settled_present, settled_absent);
         }
         Ok(Outcome::Done)
     }
@@ -4600,7 +4407,7 @@ impl VmExecutor {
                     && c.tenant == tenant
                     && !c.needs_reopen
                     && c.surely_its_owners()
-                    && c.crash.is_none()
+                    && !c.crashed
                     && others.len() < 3
                 {
                     others.push(i);
@@ -7109,37 +6916,16 @@ fn setup_hosts() -> Result<Vec<(String, Ipv4Addr)>> {
     for (name, ip) in &hosts {
         wait_host_healthy(name, *ip, 120)?;
     }
-    let exec = VmExecutor::new(hosts.clone(), false, false);
+    let exec = VmExecutor::new(hosts.clone(), false);
     for host in 1..=exec.host_count() {
         exec.send_zones(host)?;
     }
     Ok(hosts)
 }
 
-fn run_wal_follows_workload() -> Result<()> {
-    let hosts = setup_hosts()?;
-    let mut exec = VmExecutor::new(hosts, true, false);
-
-    // Seed with the canonical WalFollows prefix from SeedProfile::WalFollows (seeds 1..=3).
-    // Truncating each seed to the exact 16-op WalFollows protocol prefix keeps the JSON payload
-    // compact while still allowing Falsim's structured mutator to permute and shrink steps.
-    let seeds: Vec<Vec<Op>> = (1..=3)
-        .map(|seed| {
-            let sched: Schedule = SeedProfile::WalFollows.generate(seed);
-            sched.ops.into_iter().take(16).collect()
-        })
-        .collect();
-
-    let ops = explore_ops(&seeds)?;
-    for op in ops {
-        exec.execute_op(op)?;
-    }
-    exec.heal_and_verify_all()
-}
-
 fn run_fencing_probe_ordering_workload() -> Result<()> {
     let hosts = setup_hosts()?;
-    let mut exec = VmExecutor::new(hosts, false, false);
+    let mut exec = VmExecutor::new(hosts, false);
 
     // Deterministic setup before the operation checkpoint: create one persistent cell on host-a
     // and upload two initial durable extents so both hosts can race head publish vs takeover.
@@ -7217,7 +7003,7 @@ fn run_fencing_probe_ordering_workload() -> Result<()> {
 
 fn run_corpus_ops_workload() -> Result<()> {
     let hosts = setup_hosts()?;
-    let mut exec = VmExecutor::new(hosts, false, true);
+    let mut exec = VmExecutor::new(hosts, true);
 
     // Seed from decoded `cladefs_model::corpus` tapes plus `SeedProfile::{Plain, Zombies}`.
     let mut seeds: Vec<Vec<Op>> = Vec::new();
@@ -7247,7 +7033,7 @@ fn run_corpus_ops_workload() -> Result<()> {
 fn run_wal_preserve_on_take_workload() -> Result<()> {
     let collector = PeerWalTraceCollector::start()?;
     let hosts = setup_hosts()?;
-    let mut exec = VmExecutor::new(hosts, false, false).with_trace_collector(collector, true);
+    let mut exec = VmExecutor::new(hosts, false).with_trace_collector(collector, true);
 
     // Canonical Peer WAL writer-crash takeover schedules matching
     // `crates/cladefs/tests/madsim/wal_trace.rs::peer_wal_trace_rejects_broken_preserve_peer_on_take`.
@@ -7802,7 +7588,7 @@ fn run_peer_wal_trace_coverage_workload() -> Result<()> {
 fn run_profiles_and_corpus_workload() -> Result<()> {
     let collector = PeerWalTraceCollector::start()?;
     let hosts = setup_hosts()?;
-    let mut exec = VmExecutor::new(hosts, false, true).with_trace_collector(collector, false);
+    let mut exec = VmExecutor::new(hosts, true).with_trace_collector(collector, false);
 
     // Build structured seed pool spanning all seeded profiles plus every corpus family.
     let mut seeds: Vec<Vec<Op>> = Vec::new();
@@ -7870,16 +7656,22 @@ fn reported(run: Result<()>) -> Result<()> {
     run
 }
 
-/// Runs all 15 `corpus::aimed_seeds()` (14 left-log witnesses + 1 Peer WAL
-/// declared-lost witness) on real VMs and recording exact per-record aim satisfaction.
+/// Runs the `corpus::aimed_seeds()` on real VMs and records exact per-record aim satisfaction: all but
+/// those that cut one host off from the bucket, which no VM suite does.
 fn run_aimed_corpus_workload() -> Result<()> {
     let collector = PeerWalTraceCollector::start()?;
     let hosts = setup_hosts()?;
-    let mut exec = VmExecutor::new(hosts, false, false).with_trace_collector(collector, false);
+    let mut exec = VmExecutor::new(hosts, false).with_trace_collector(collector, false);
 
-    let aimed_list = corpus::aimed_seeds();
-    let seeds: Vec<Vec<Op>> =
-        aimed_list.iter().map(|a| tape::decode_schedule(&a.tape).ops).collect();
+    let cuts = |op: &Op| matches!(op, Op::NetworkFault { kind: NetFaultKind::CutFromGcs { .. } });
+    let (aimed_list, seeds): (Vec<_>, Vec<Vec<Op>>) = corpus::aimed_seeds()
+        .into_iter()
+        .map(|aimed| {
+            let ops = tape::decode_schedule(&aimed.tape).ops;
+            (aimed, ops)
+        })
+        .filter(|(_, ops)| !ops.iter().any(cuts))
+        .unzip();
 
     let ops = explore_ops(&seeds)?;
     let matched_idx = seeds.iter().position(|s| s == &ops);
@@ -7910,7 +7702,7 @@ fn run_aimed_corpus_workload() -> Result<()> {
 fn run_versions_readers_gc_workload() -> Result<()> {
     let hosts = setup_hosts()?;
     let mut exec =
-        VmExecutor::new(hosts, false, false).with_verify_gc_quiet(true).with_evacuate_on_heal(true);
+        VmExecutor::new(hosts, false).with_verify_gc_quiet(true).with_evacuate_on_heal(true);
     let mut seeds: Vec<Vec<Op>> = corpus::gc_forks_and_cleanup_seeds()
         .iter()
         .map(|raw| tape::decode_schedule(raw).ops)
@@ -7930,7 +7722,7 @@ fn run_versions_readers_gc_workload() -> Result<()> {
 /// faults, and a bucket ratcheted under a cell in use.
 fn run_core_and_config_workload() -> Result<()> {
     let hosts = setup_hosts()?;
-    let mut exec = VmExecutor::new(hosts, false, false);
+    let mut exec = VmExecutor::new(hosts, false);
     let mut seeds: Vec<Vec<Op>> =
         corpus::core_and_config_seeds().iter().map(|raw| tape::decode_schedule(raw).ops).collect();
     seeds.push(vec![
@@ -7956,7 +7748,7 @@ fn run_core_and_config_workload() -> Result<()> {
 /// The schedule that `wsi_PW4RiUM-er1HHoKP` was found by.
 fn run_stat_after_restart_workload() -> Result<()> {
     let hosts = setup_hosts()?;
-    let mut exec = VmExecutor::new(hosts, false, false);
+    let mut exec = VmExecutor::new(hosts, false);
     exec.stat_at_once = true;
     let first = corpus::core_and_config_seeds().into_iter().next().context("no such schedule")?;
     for op in explore_ops(&[tape::decode_schedule(&first).ops])? {
@@ -7973,7 +7765,7 @@ fn run_stat_after_restart_workload() -> Result<()> {
 fn run_peer_wal_corpus_workload() -> Result<()> {
     let collector = PeerWalTraceCollector::start()?;
     let hosts = setup_hosts()?;
-    let mut exec = VmExecutor::new(hosts, false, false).with_trace_collector(collector, false);
+    let mut exec = VmExecutor::new(hosts, false).with_trace_collector(collector, false);
     // A search runs its schedules in order, one a branch: those for what none else reaches first.
     let mut seeds: Vec<Vec<Op>> = Vec::new();
     // As `peer_wal_gone_seeds` has it, but with the bucket back only once both hosts are lost, so
@@ -8055,7 +7847,7 @@ fn witness_sought(exec: &VmExecutor, family: Option<usize>) {
 fn run_handover_corpus_workload(half: usize) -> Result<()> {
     let collector = PeerWalTraceCollector::start()?;
     let hosts = setup_hosts()?;
-    let mut exec = VmExecutor::new(hosts, false, false).with_trace_collector(collector, false);
+    let mut exec = VmExecutor::new(hosts, false).with_trace_collector(collector, false);
     let corpus = corpus::ephemeral_and_handover_seeds();
     let seeds: Vec<Vec<Op>> = corpus
         .chunks(corpus.len().div_ceil(2))
@@ -8074,7 +7866,7 @@ fn run_handover_corpus_workload(half: usize) -> Result<()> {
 fn run_handover_and_sought_workload() -> Result<()> {
     let collector = PeerWalTraceCollector::start()?;
     let hosts = setup_hosts()?;
-    let mut exec = VmExecutor::new(hosts, false, false).with_trace_collector(collector, false);
+    let mut exec = VmExecutor::new(hosts, false).with_trace_collector(collector, false);
 
     let mut seeds: Vec<Vec<Op>> = Vec::new();
     // Targeted disturbed-handover schedules covering every real-VM `During::*` variant +
@@ -8177,29 +7969,6 @@ fn run_handover_and_sought_workload() -> Result<()> {
 // ---------------------------------------------------------------------------
 // Native Falsim tests
 // ---------------------------------------------------------------------------
-
-#[falsim_test::test(
-    ModelCluster::new("wal_follows_intact")
-        .default_branches(8)
-        .virtual_ms(25_000)
-        .check_coverage(|cov| check_daemon_probes(cov, &["wal_recover"]))
-        .suite()
-)]
-fn wal_follows_intact() -> Result<()> {
-    run_wal_follows_workload()
-}
-
-#[falsim_test::test(
-    ModelCluster::new("wal_follows_mutant_needs_rule")
-        .default_branches(8)
-        .virtual_ms(25_000)
-        .host_env(&["CLADEFS_FALSIM_DISABLE_RULE=wal_follows"])
-        .suite()
-)]
-#[ignore = "paired mutant proof: expects lost-durable-extent failure with wal_follows disabled"]
-fn wal_follows_mutant_needs_rule() -> Result<()> {
-    run_wal_follows_workload()
-}
 
 #[falsim_test::test(
     ModelCluster::new("wal_preserve_on_take_intact")

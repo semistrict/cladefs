@@ -310,7 +310,7 @@ Opening a cell takes its head, recovers it from the bucket, and puts the write-a
 - the cell's last commit is one of the log's: the segments up to it had landed, and the rest go on after it;
 - it is the commit the log starts from: all of the log goes on after it;
 - it is neither: another writer's commits moved the cell on.
-  The cell refuses to open (`ESTALE`) until `cladefsctl take` drops the log, and the commits in it, which were never acknowledged, are lost (rule `wal_follows`).
+  The cell refuses to open (`ESTALE`) until `cladefsctl take` drops the log, and the commits in it, which were never acknowledged, are lost.
 
 The segments that go on are stamped with the new epoch and new numbers in memory as they upload; their files stay as they were.
 Opening on another host is the same with no log.

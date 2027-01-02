@@ -151,10 +151,9 @@ Each has a test, and draws what no other does.
 A rule search turns a protocol rule off and runs seeds until one loses what a guest was told.
 It shows that the rule is needed and that the oracle would notice.
 A seed counts only if the same schedule passes with every rule on.
-One rule has a standing search, `wal_follows`, whose profile builds the diverging log by hand.
-For the others there is `search_named_rule`, run by hand with a rule and a profile.
+No rule has a standing search: `search_named_rule` is run by hand with a rule and a profile.
 The reason is measured: over 2,000 seeds a rule, faults that know nothing of the protocol's state never reached most rules' races.
-Those rules are shown needed by spec mutations in `crates/spec_models`.
+The rules are shown needed by spec mutations in `crates/spec_models`.
 
 ## Coverage-guided fuzzing
 
@@ -190,10 +189,8 @@ A fault lowers what may be expected by exactly what the level promises:
 
 Three things look like more than they tell (board 20040):
 
-- What a host reads of an extent whose fate is unsure holds on that host.
-  A host the cell left goes on from its own log if it gets the cell back, as long as no later owner's commit is in the bucket (rule `wal_follows`), and brings back what that log holds.
-  So a sync with nothing to upload seals no read of an extent while another host's log may hold a commit of it.
-  A commit of the owner's own in the bucket ends every other log, and a version is one, whether the guest changed anything or not.
+- What a host reads of an extent whose fate is unsure holds on that host alone, until its next upload.
+  From then on it is for good, a sync with nothing to upload included: a host the cell left goes on from the bucket if it gets the cell back, and brings back no commit that the bucket lacks.
 - An answer comes from the daemon that is up as it is given.
   If the host died of a crash cut after the step before, that daemon has none of its cells, and the model hears of the crash before the answer.
 - A call whose daemon dies has no answer, as one that times out: all of it may be done, or nothing.

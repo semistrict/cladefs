@@ -112,7 +112,7 @@ pub fn run_tape(input: &[u8], trace: &mut StateTrace) -> CoverageReport {
 
 /// Runs a [`Schedule`] under a fresh deterministic MadSim runtime with `bucket_cell::Rules::ALL`.
 pub fn run_schedule(schedule: &Schedule, trace: &mut StateTrace) -> CoverageReport {
-    run_schedule_with_rules(schedule, bucket_cell::Rules::ALL, trace, None)
+    run_schedule_with_rules(schedule, bucket_cell::Rules::ALL, trace)
 }
 
 /// Runs a [`Schedule`] with explicit `bucket_cell::Rules` (used by negative rule searches).
@@ -120,7 +120,6 @@ pub(super) fn run_schedule_with_rules(
     schedule: &Schedule,
     rules: bucket_cell::Rules,
     trace: &mut StateTrace,
-    witness: Option<super::rules::WalFollows>,
 ) -> CoverageReport {
     let _cleanup = ThreadStateCleanup;
     bucket_cell::set_rules(rules);
@@ -137,8 +136,7 @@ pub(super) fn run_schedule_with_rules(
     let rt = madsim::runtime::Runtime::with_seed_and_config(schedule.madsim_seed, cfg);
     let owned_schedule = schedule.clone();
     let owned_trace = std::mem::take(trace);
-    let (mut report, returned_trace) =
-        rt.block_on(execute_schedule(owned_schedule, owned_trace, witness));
+    let (mut report, returned_trace) = rt.block_on(execute_schedule(owned_schedule, owned_trace));
     *trace = returned_trace;
     drop(rt);
     report.record_buggify_sites(bucket_cell::buggify::site_counts());
@@ -419,24 +417,6 @@ impl ExecCtx {
         let ObjectsCopy { bucket, writing } = self.cluster.copy_objects();
         writing.await;
         bucket
-    }
-
-    /// Tells the model of a Peer WAL of cell `idx` that the next host to take it recovers nothing of:
-    /// its head names none, the cell's commits uploaded or a take told to drop it landed whenever it
-    /// did, or it was declared lost.
-    pub(super) async fn note_peer_wal(&mut self, idx: usize) {
-        let cell = &self.model.cells[idx];
-        if !cell.logs.in_peer_wal() {
-            return;
-        }
-        let id = CellId { tenant: cell.tenant, id: cell.cell };
-        let bucket = self.bucket_beneath_faults().await;
-        let head = bucket_cell::head::get(&*bucket, id).await.expect("a bucket of no faults reads");
-        let Some(head) = head else { return };
-        let lost = bucket_cell::head::peer_lost(&*bucket, &head).await;
-        if head.wal_peer.is_none() || lost.expect("a bucket of no faults reads") {
-            self.model.cells[idx].logs.peer_wal_gone();
-        }
     }
 
     /// Tells the model of a take of cell `idx` with `token`, told to drop its Peer WAL, that ended as
@@ -966,10 +946,9 @@ impl ExecCtx {
         })
     }
 
-    /// Takes cell `idx` on `host` with `token`. A host that has its directory still, as one started
-    /// again with its disk does, is told to place it instead: its local WAL stays, for its next
-    /// opening to go on from or refuse (`Wal::rebase`). A copy the cell left, which answers
-    /// `ESTALE`, is dropped and the cell made there again, as CreateCell's `ALREADY_EXISTS` asks.
+    /// Takes cell `idx` on `host` with `token`. A host that has it still, its daemon up since it had
+    /// it, is told to place it instead. A copy the cell left, which answers `ESTALE`, is dropped and
+    /// the cell made there again, as CreateCell's `ALREADY_EXISTS` asks.
     pub(super) async fn take_or_place(
         &mut self,
         idx: usize,
@@ -979,7 +958,6 @@ impl ExecCtx {
     ) -> Result<(), NotTaken> {
         let connected = self.connect_on_manager(host).await;
         let mut cli = connected.map_err(|_| NotTaken::before(None))?;
-        self.note_peer_wal(idx).await;
         let cell = &mut self.model.cells[idx];
         cell.takes_asked.insert(token);
         let (owner, left) = (cell.owner, host != cell.owner || cell.contested);
@@ -1045,7 +1023,6 @@ impl ExecCtx {
         let mut cli = connected.map_err(|_| NotTaken::before(None))?;
         self.model.cells[idx].takes_asked.insert(token);
         self.drop_copy(&mut cli, idx, host).await.map_err(NotTaken::before)?;
-        self.note_peer_wal(idx).await;
         let taking = taking(&self.model.cells[idx], token, force_drop_wal);
         self.ask(cli.create_cell(taking)).await.map_err(NotTaken::taking)?;
         self.model.cells[idx].on_left_copy = false;
@@ -1314,12 +1291,6 @@ impl ExecCtx {
                     if self.model.cells[idx].promote_all_to_cold() {
                         self.observer().milestone("settled_by_a_sync");
                     }
-                    if self.rebooted.contains(&h) {
-                        self.observer().milestone("synced_since_a_reboot");
-                    }
-                    if !self.model.cells[idx].settled.is_empty() {
-                        self.observer().milestone("synced_beside_a_left_log");
-                    }
                     Outcome::Done
                 }
                 Err(Some(st)) => {
@@ -1385,9 +1356,6 @@ impl ExecCtx {
                         self.observer().milestone("settled_by_a_version");
                     }
                     self.observer().milestone("version_made");
-                    if self.rebooted.contains(&h) {
-                        self.observer().milestone("version_made_since_a_reboot");
-                    }
                     Outcome::Done
                 }
                 Err(Some(st)) => {
@@ -2314,9 +2282,7 @@ impl ExecCtx {
                 return Outcome::GaveUp;
             };
             if fault_free && self.model.cells[idx].head_durable {
-                if self.model.cells[idx].settle(settled_present, settled_absent) {
-                    self.observer().milestone("left_log_went_on");
-                }
+                self.model.cells[idx].settle(settled_present, settled_absent);
             }
             self.leave_open_if(had_open, cell_id, owner, g).await;
             Outcome::Done
@@ -3404,7 +3370,6 @@ pub(super) fn taking(cell: &CellModel, token: u64, force_drop_wal: bool) -> Crea
 async fn execute_schedule(
     schedule: Schedule,
     mut trace: StateTrace,
-    mut witness: Option<super::rules::WalFollows>,
 ) -> (CoverageReport, StateTrace) {
     if steps_told() {
         eprintln!("schedule of seed {}: {:?}", schedule.madsim_seed, schedule.config);
@@ -3457,11 +3422,7 @@ async fn execute_schedule(
 
             for (step_idx, op) in ops.into_iter().enumerate() {
                 ctx.observer_trace.set_step(step_idx);
-                if let Some(proof) = &mut witness {
-                    proof.step(&mut ctx, op).await;
-                } else {
-                    ctx.step(op).await;
-                }
+                ctx.step(op).await;
             }
             ctx.observer_trace.set_step(ctx.schedule.ops.len());
 

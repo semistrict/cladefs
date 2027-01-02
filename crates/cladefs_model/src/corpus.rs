@@ -734,7 +734,7 @@ pub struct Aimed {
 
 /// The schedules that MadSim's `replay_corpus_and_report` holds to what they are for.
 pub fn aimed_seeds() -> Vec<Aimed> {
-    let mut out = left_log_seeds();
+    let mut out = lost_commit_seeds();
     out.extend(peer_wal_gone_seeds());
     out
 }
@@ -783,7 +783,7 @@ pub fn sought() -> Vec<Sought> {
         },
         Sought {
             schedule: handed_over_from_a_lost_disk,
-            reaches: &["handover_committed", "synced_beside_a_left_log"],
+            reaches: &["handover_committed", "settled_by_a_sync"],
         },
         Sought {
             schedule: busy_owner_of_dead_backup,
@@ -791,26 +791,17 @@ pub fn sought() -> Vec<Sought> {
         },
         Sought { schedule: late_version, reaches: &["told_version_dropped_late"] },
         Sought {
-            schedule: |seed| rebooted_daemon(seed, Op::SyncCell { cell_idx: 0 }),
-            reaches: &["synced_since_a_reboot"],
-        },
-        Sought {
-            schedule: |seed| rebooted_daemon(seed, Op::MakeVersion { cell_idx: 0, keep_last: 0 }),
-            reaches: &["version_made_since_a_reboot"],
-        },
-        Sought {
             schedule: leftover_forks_without_peers,
             reaches: &["final_leftover_swept_without_peers"],
         },
     ]
 }
 
-/// What a host tells of a cell that another host has a log of (board 20040). Host 1 commits what the
-/// bucket hasn't, host 3 takes the cell without it, and host 1 takes it back: it goes on from its
-/// own log, unless a commit of host 3's is in the bucket (rule `wal_follows`). The bucket fails from
-/// before host 1 commits, its guest let in already, until it is dead, its files written: it would
-/// upload the commit before host 3 asks.
-fn left_log_seeds() -> Vec<Aimed> {
+/// What a commit that its owner had alone comes to once another host has the cell (board 20040). Host
+/// 1 commits it with the bucket out of its reach, host 3 takes the cell without it, and what host 3
+/// reads is for good once the bucket has all it has, whoever has the cell next: host 1 too goes on
+/// from the bucket.
+fn lost_commit_seeds() -> Vec<Aimed> {
     let write = |commit| Op::GuestWriteCommit {
         cell_idx: 0,
         commit,
@@ -831,81 +822,90 @@ fn left_log_seeds() -> Vec<Aimed> {
         with_others: false,
         beside: Beside::WAIT,
     };
-    // Has the copy its target left dropped, and the cell left where it is.
+    let bucket = |level| Op::BucketFault { level };
+    let network = |kind| Op::NetworkFault { kind };
+    let mut quiet = ClusterConfig::standard_3host();
+    (quiet.ephemeral, quiet.buggify) = (false, false);
+    let (home, away) = (take(1), take(2));
+
+    // Host 1's daemon ends with it, and another starts on the same disk. The bucket fails until then:
+    // the daemon would upload the commit before host 3 asks.
+    let out = bucket(BucketFaultLevel::BlackHole);
+    let ended = |taking| {
+        vec![
+            Op::AdvanceTime { millis: 300 },
+            Op::CrashHost { host: 1, lose_disk: false, restart_now: false },
+            bucket(BucketFaultLevel::Healthy),
+            taking,
+            read,
+            Op::RestartHost { host: 1 },
+        ]
+    };
+    // Or goes on, cut off from the bucket alone, with a copy that the cell has left by the time it
+    // reaches the bucket again.
+    let mut cut_off = quiet;
+    cut_off.bucket = BucketBackend::GcsRegional;
+    let cut = network(NetFaultKind::CutFromGcs { host: 1 });
+    let fenced = vec![take(3), network(NetFaultKind::Heal), read];
+    // Has that copy dropped, and the cell left where it is.
     let drop_left = plan(1, HandoverAction::PreCopyAndCancel);
     let hand_over = plan(2, HandoverAction::PreCopyAndCommit);
-    let lose_left = Op::CrashHost { host: 1, lose_disk: true, restart_now: true };
-    let mut quiet = ClusterConfig::standard_3host();
-    quiet.ephemeral = false;
-    quiet.buggify = false;
 
-    // What becomes of the cell from there, and of the log host 1 has.
-    let (home, away) = (take(1), take(2));
-    let (ordered, wal) = ((SimFsync::Ordered, take(3)), (SimFsync::Wal, take_without_wal));
-    let cases: [(_, &[Op], &[_]); 7] = [
-        // With nothing to upload, a sync leaves it, and host 1 goes on from it: what it has then is
-        // for good once it syncs too, as host 3 had no commit of its own.
-        (
-            ordered,
-            &[sync, read, home, read, sync, read, away, read],
-            &["synced_beside_a_left_log", "left_log_went_on", "settled_by_a_sync"],
-        ),
-        // A version is a commit too, and ends it, as one of its guest's does.
-        (ordered, &[version, read, home, read], &["settled_by_a_version", "stale_copy_dropped"]),
-        (ordered, &[write(SimCommit::Uploaded), read, home, read], &["stale_copy_dropped"]),
-        // Dropped, it is gone.
-        (
-            ordered,
-            &[drop_left, sync, read, away, read],
-            &["stale_copy_dropped", "settled_by_a_sync"],
-        ),
-        // So it is once the cell is made on host 1 again, which has another log of it then.
-        (
-            ordered,
-            &[drop_left, home, read, away, read, sync],
-            &["stale_copy_dropped", "settled_by_a_sync"],
-        ),
-        // Who is handed the cell by host 3, or takes it without the Peer WAL, has no more of it than
-        // host 3 had: with host 1's disk it is gone.
-        (
-            ordered,
-            &[hand_over, lose_left, take(3), read, sync],
-            &["handover_committed", "settled_by_a_sync"],
-        ),
-        (wal, &[lose_left, away, read, sync], &["wal_force_dropped", "settled_by_a_sync"]),
+    // What becomes of the cell from there, and what that must reach.
+    type Then = Vec<(Vec<Op>, &'static [&'static str])>;
+    let from_an_ended_daemon: Then = vec![
+        (vec![sync, read, home, read, sync, away, read], &["settled_by_a_sync"]),
+        (vec![version, read, home, read], &["settled_by_a_version"]),
+        // Who is handed the cell by host 3 has no more of it than host 3 had.
+        (vec![hand_over, home, read, sync], &["handover_committed", "settled_by_a_sync"]),
     ];
-    let mut out = Vec::new();
+    let without_its_wal: Then =
+        vec![(vec![away, read, sync], &["wal_force_dropped", "settled_by_a_sync"])];
+    // Not here: a sync on host 3 and then the cell back home with that copy still there, as host 1
+    // goes on from its own log then (board 20923).
+    let from_a_fenced_daemon: Then = vec![
+        (vec![version, home, read], &["settled_by_a_version"]),
+        (vec![drop_left, sync, read, away, read], &["stale_copy_dropped", "settled_by_a_sync"]),
+        (
+            vec![drop_left, home, read, away, read, sync],
+            &["stale_copy_dropped", "settled_by_a_sync"],
+        ),
+    ];
+    let ways = [
+        (quiet, SimFsync::Ordered, out, ended(take(3)), from_an_ended_daemon),
+        (quiet, SimFsync::Wal, out, ended(take_without_wal), without_its_wal),
+        (cut_off, SimFsync::Ordered, cut, fenced, from_a_fenced_daemon),
+    ];
+    let mut seeds = Vec::new();
     // A write host 3 reads absent, and the free of an uploaded extent, which it reads there still.
-    for left in [write(SimCommit::Ordered), free] {
-        for ((fsync, take_from_it), then, reaches) in cases {
-            let mut ops = vec![
-                Op::CreateCell {
-                    host: 1,
-                    tenant: 0,
-                    kind: SimCellKind::Disk,
-                    fsync,
-                    ephemeral: false,
-                    large_cap: false,
-                    short_upload_interval: false,
-                },
-                Op::GuestOpen { cell_idx: 0 },
-                write(SimCommit::Uploaded),
-                Op::BucketFault { level: BucketFaultLevel::BlackHole },
-                left,
-                Op::AdvanceTime { millis: 300 },
-                Op::CrashHost { host: 1, lose_disk: false, restart_now: false },
-                Op::BucketFault { level: BucketFaultLevel::Healthy },
-                take_from_it,
-                read,
-                Op::RestartHost { host: 1 },
-            ];
-            ops.extend_from_slice(then);
-            // One whose hand-over is left to land, where others have its caller abort it at once.
-            let tape = tape::encode_schedule(&base_schedule(3, quiet, ops));
-            out.push(Aimed { tape, reaches });
+    for lost in [write(SimCommit::Ordered), free] {
+        for (config, fsync, out_of_reach, taken, then) in &ways {
+            for (then, reaches) in then {
+                let mut ops = vec![
+                    Op::CreateCell {
+                        host: 1,
+                        tenant: 0,
+                        kind: SimCellKind::Disk,
+                        fsync: *fsync,
+                        ephemeral: false,
+                        large_cap: false,
+                        short_upload_interval: false,
+                    },
+                    // Before its bucket fails it.
+                    Op::GuestOpen { cell_idx: 0 },
+                    write(SimCommit::Uploaded),
+                    *out_of_reach,
+                    lost,
+                ];
+                ops.extend(taken);
+                ops.extend(then);
+                // One whose hand-over is left to land, where others have its caller abort it at once.
+                let tape = tape::encode_schedule(&base_schedule(3, *config, ops));
+                seeds.push(Aimed { tape, reaches });
+            }
         }
     }
-    out
+    seeds
 }
 
 /// A take told to drop the Peer WAL whose host dies of a crash cut, before it answers and at any
@@ -977,9 +977,9 @@ fn refused_forced_take(bucket: BucketBackend, level: BucketFaultLevel, seed: u64
     tape::encode_schedule(&base_schedule(seed, cfg, ops))
 }
 
-/// A Peer WAL gone with a commit that no host's log has either: by a take told to drop it that then
-/// failed, and by its backup declared lost. Host 3 takes the cell after, which gives it no log of that
-/// commit, and what host 1, its disk lost, reads and syncs from there on is for good.
+/// A Peer WAL gone with a commit that its owner's daemon ended with: by a take told to drop it that
+/// then failed, and by its backup declared lost. Host 3 takes the cell after, without that commit, and
+/// what host 1 reads and syncs from there on is for good.
 fn peer_wal_gone_seeds() -> Vec<Aimed> {
     vec![Aimed {
         tape: peer_wal_declared_lost(0),
@@ -1074,9 +1074,9 @@ fn late_version(seed: u64) -> Vec<u8> {
     tape::encode_schedule(&base_schedule(seed, cfg, ops))
 }
 
-/// A hand-over whose source loses its disk once its target has the cell, before anyone hears so: the
-/// target has the log it was handed all the same, so what another host reads and syncs is not for
-/// good.
+/// A hand-over whose source loses its disk once its target has the cell, before anyone hears so, and
+/// with it a commit that the bucket lacks: a host that takes the cell from the target has it without
+/// that commit, and what it reads is for good once it syncs.
 fn handed_over_from_a_lost_disk(seed: u64) -> Vec<u8> {
     let mut cfg = ClusterConfig::standard_3host();
     cfg.buggify = false;
@@ -1108,36 +1108,6 @@ fn handed_over_from_a_lost_disk(seed: u64) -> Vec<u8> {
         Op::TakeCell { cell_idx: 0, target_host: 3, force_drop_wal: false },
         Op::GuestReadVerify { cell_idx: 0 },
         Op::SyncCell { cell_idx: 0 },
-    ];
-    tape::encode_schedule(&base_schedule(seed, cfg, ops))
-}
-
-/// A sync, or a version's making, `asked` and told done by a daemon started since the last step, its
-/// host dead of a crash cut as it was asked, and up again within the step (board 20040): it uploaded
-/// what the crash left, not what the daemon before it was told.
-fn rebooted_daemon(seed: u64, asked: Op) -> Vec<u8> {
-    let mut cfg = ClusterConfig::standard_3host();
-    cfg.buggify = false;
-    let write =
-        |commit, size| Op::GuestWriteCommit { cell_idx: 0, commit, size, burst_len: 1, salt: 7 };
-    let ops = vec![
-        Op::CreateCell {
-            host: 1,
-            tenant: 0,
-            kind: SimCellKind::Disk,
-            fsync: SimFsync::Ordered,
-            ephemeral: false,
-            large_cap: true,
-            short_upload_interval: true,
-        },
-        write(SimCommit::Uploaded, WriteSize::Block4K),
-        Op::DiskFault { io_faults: false, nvme_latency: true, crash_cut: true },
-        write(SimCommit::Ordered, WriteSize::LargeExtent),
-        Op::GuestFreeCommit { cell_idx: 0, commit: SimCommit::Ordered },
-        asked,
-        Op::DiskFault { io_faults: false, nvme_latency: false, crash_cut: false },
-        Op::TakeCell { cell_idx: 0, target_host: 1, force_drop_wal: false },
-        Op::GuestReadVerify { cell_idx: 0 },
     ];
     tape::encode_schedule(&base_schedule(seed, cfg, ops))
 }

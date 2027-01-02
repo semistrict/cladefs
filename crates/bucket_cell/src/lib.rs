@@ -667,11 +667,6 @@ rules! {
     /// The collector gives up on the forks being made of versions dropped.
     /// Spec: `bucket/NoCollectorAbandons` (`crates/spec_models/src/bucket.rs`).
     collector_abandons,
-    /// A host's write-ahead log is put after the cell's end only if the cell's last commit is
-    /// one of the log's or the one it started from: otherwise another writer's commits came after
-    /// what the log holds, and it diverged (doc-14, Opening a cell).
-    /// Spec: `bucket/NoWalFollows` (`crates/spec_models/src/bucket.rs`).
-    wal_follows,
     /// cladefs: a fork of a cell to a child in another cell, a writable fork or a version's clone,
     /// has a reference under the parent's cell ([`layout::reference`]), for which that cell's
     /// passes keep the parent's state at the origin: a pass lists nothing of the child's cell, and,
@@ -821,10 +816,6 @@ pub fn rules() -> Rules {
         let rule = raw.to_string_lossy();
         match rule.as_ref() {
             "" => Rules::ALL,
-            "wal_follows" => {
-                log::warn!("FALSIM MUTANT: disabled protocol rule wal_follows");
-                Rules { wal_follows: false, ..Rules::ALL }
-            }
             "wal_preserve_on_take" => {
                 log::warn!("FALSIM MUTANT: disabled protocol rule wal_preserve_on_take");
                 Rules { wal_preserve_on_take: false, ..Rules::ALL }

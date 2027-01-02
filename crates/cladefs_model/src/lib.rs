@@ -15,7 +15,6 @@
 pub mod config;
 pub mod corpus;
 pub mod coverage_guards;
-pub mod logs;
 pub mod model;
 pub mod observer;
 pub mod ops;

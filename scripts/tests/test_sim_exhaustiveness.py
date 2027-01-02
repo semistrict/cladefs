@@ -22,18 +22,18 @@ from pylib.sim_inventory import (
 
 class SimExhaustiveness(unittest.TestCase):
     def test_parity_resolves_every_matching_binary_but_never_an_ignored_case(self):
-        cases = [(123, ("test",), "board 1: an old log returned")]
+        cases = [(123, ("test",), "board 1: a freed extent returned")]
+        mutated = ("cladefs::madsim",
+                   "wal_trace::peer_wal_trace_rejects_broken_preserve_peer_on_take")
         phases = {
-            ("cladefs::madsim", "logs_need_to_follow_needs_wal_follows"): "searches",
-            ("cladefs::madsim", "wal_trace::peer_wal_trace_rejects_broken_preserve_peer_on_take"):
-                "simulated",
+            mutated: "simulated",
             ("first", "test"): "simulated",
             ("second", "test"): "once",
             ("third", "test"): "ignored",
         }
         joint = ["wal_dropped_by_a_refused_take", "settled_by_a_sync"]
         corpus = {
-            "aimed": [{"reaches": ["left_log_went_on"]}],
+            "aimed": [{"reaches": ["settled_by_a_version"]}],
             "sought": [{"reaches": joint}, {"reaches": [joint[0]]}],
             "sought_among": 2000,
         }
@@ -54,7 +54,7 @@ class SimExhaustiveness(unittest.TestCase):
             checklist(repeated[1:], phases, corpus)
         with self.assertRaisesRegex(ValueError, "unresolved regression"):
             checklist([(123, ("missing",), "a lost write")], phases, corpus)
-        phases["cladefs::madsim", "logs_need_to_follow_needs_wal_follows"] = "ignored"
+        phases[mutated] = "ignored"
         with self.assertRaisesRegex(ValueError, "missing active negative test"):
             checklist(cases, phases, corpus)
 

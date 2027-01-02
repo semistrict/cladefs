@@ -137,8 +137,8 @@ e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_a
 crate cladefs_model harness
 e2e //crates/cladefs_model:cladefs_model_test cladefs_model/tests/replay.rs structured_replay_keeps_the_complete_workload
   config.rs corpus.rs lib.rs ops.rs seed_gen.rs tape.rs
-e2e //crates/cladefs_model:cladefs_model_test cladefs_model/tests/replay.rs an_old_log_can_return_until_a_later_owner_uploads_a_change
-  logs.rs model.rs
+e2e //crates/cladefs_model:cladefs_model_test cladefs_model/tests/replay.rs an_earlier_owner_brings_back_nothing_once_a_later_one_synced
+  model.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs sim_corpus_reaches_all_modes_and_buggify_sites
   coverage_guards.rs observer.rs
 
