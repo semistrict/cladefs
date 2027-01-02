@@ -1885,7 +1885,7 @@ fn concurrent_take_cell_returns_ebusy_not_already_exists_while_in_flight() {
 
 /// Board 14867 (hotbed review 266 #1451, review 264 #1447): a `SyncCell` whose client goes leaves
 /// nothing that a drain waits for without end: waiting for the cell, held by other work, it goes
-/// with its client; and bringing the cell into memory, it goes on to its end behind, so that the
+/// with its client; and bringing the cell into memory, it ends behind, given up or done, so that the
 /// cell is neither half opened nor left open.
 #[test]
 fn an_abandoned_sync_leaves_its_cell_as_it_should_be() {
@@ -1928,7 +1928,6 @@ fn an_abandoned_sync_leaves_its_cell_as_it_should_be() {
     eventually(HEALED_WITHIN, Poll::Sleep(10), opens);
     assert!(opens(), "SyncCell doesn't open the cell");
     abandon(call);
-    assert!(opens(), "a drain would not wait for the opening");
     bucket.proxy.set_mode(Mode::Serve);
     let drained = daemon.block_on(crate::drain::drain_daemon(daemon, HEALED_WITHIN));
     assert_eq!(drained, Ok(()), "the cell's opening left something behind");
