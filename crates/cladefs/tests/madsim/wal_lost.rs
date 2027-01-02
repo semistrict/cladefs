@@ -236,12 +236,19 @@ async fn assert_never_asked_to_drop(
 }
 
 /// How a replica a taker was to read ended.
-#[derive(Debug)]
 struct Fate {
     /// The taker fenced it, before it went.
     fenced: bool,
     /// How long after the taker's head landed.
     after: Duration,
+}
+
+impl std::fmt::Display for Fate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { fenced, after } = self;
+        let how = if *fenced { "fenced" } else { "gone, not fenced" };
+        write!(f, "{how} {after:?} after the taker's head")
+    }
 }
 
 /// What comes first of the replica of `cell` on `peer`, its taker's head landing as `taken` is set.
@@ -379,12 +386,12 @@ async fn a_handoffs_answer_is_lost(mended: Mended) {
     let answered = across.len();
     let lost = unread(&node(taker), cell, across).await;
     let lost_before = unread(&node(taker), cell, before).await;
-    eprintln!("OUTCOME {mended:?}: {} of {answered} lost, replica {fate:?}", lost.len());
+    eprintln!("OUTCOME {mended:?}: {} of {answered} lost, replica {fate}", lost.len());
     assert!(
         fate.fenced && lost.is_empty() && lost_before.is_empty(),
         "host {taker} took the cell without an error, and lacks {lost:?} of the {answered} commits \
          its guest was answered across the hand-off from host {b1} to {b2}, and {lost_before:?} \
-         from before; the end of host {b2}'s replica: {fate:?}"
+         from before; the end of host {b2}'s replica: {fate}"
     );
     assert_never_asked_to_drop(&recorder, writer_node, id, &second).await;
     // The guest idles on, and its writer can take nothing off the head any more.
@@ -510,11 +517,11 @@ async fn an_attach_whose_answer_is_lost_keeps_the_peer_the_head_names() {
     let took = mgr.spawn(async move { take_wal_cell(taker, cell, 20, false).await });
     let took = took.await.unwrap();
     let fate = fate.await.unwrap();
-    eprintln!("OUTCOME attach: taken {took:?}, replica {fate:?}");
+    eprintln!("OUTCOME attach: taken {took:?}, replica {fate}");
     assert!(
         fate.fenced && took.is_ok(),
         "host {taker} took the cell from host 1: {took:?}; its head named host {peer}, whose \
-         replica ended so: {fate:?}"
+         replica ended so: {fate}"
     );
     let heard = madsim::time::timeout(Duration::from_secs(60), heard_rx).await;
     heard.expect("SETUP: the writer never hears that its attach failed").unwrap();
@@ -600,7 +607,6 @@ async fn a_taker_taken_from_is_not_told_of_a_loss() {
     let mgr = manager();
     all_serve(&mgr, HOSTS).await;
     let cell = create_wal_disk(&mgr).await;
-    let id = CellId { tenant: 0, id: cell };
     let faults = reach.bucket.0.gate();
     let (expected, attached) = lose_writer_with_a_tail(&nodes, &bucket, &faults, cell).await;
     let peer = host_index_for_addr(&attached.addr, HOSTS);
