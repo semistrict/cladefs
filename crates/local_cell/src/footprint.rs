@@ -100,8 +100,6 @@ impl Footprint {
             charging: Mutex::new(Charging {
                 allotment: None,
                 reserve: Reserve::BUCKET,
-                unflushed: 0,
-                checkpoint: 0,
                 forgotten: false,
             }),
             opened: Mutex::default(),
@@ -157,30 +155,6 @@ impl Footprint {
     pub fn set_reserve(&self, reserve: Reserve) {
         let mut charging = self.charging.lock().unwrap();
         charging.reserve = reserve;
-        self.counted(&charging, |_| {});
-    }
-
-    /// Counts `bytes` more sealed by commits whose flush is still to come, or fewer, if not
-    /// `more`, flushed: which their flush may hold in its log's records, its reserve's to cover
-    /// until then.
-    pub(crate) fn unflushed(&self, bytes: u64, more: bool) {
-        let mut charging = self.charging.lock().unwrap();
-        charging.unflushed = match more {
-            true => charging.unflushed.saturating_add(bytes),
-            false => charging.unflushed.saturating_sub(bytes),
-        };
-        self.counted(&charging, |_| {});
-    }
-
-    /// Sets the reserve held for an ephemeral cell's next local checkpoint rewrite (board 14993):
-    /// the transient `.new` copy written alongside the existing `local-checkpoint` file plus
-    /// entries and frees from uncovered segments.
-    pub(crate) fn set_checkpoint(&self, bytes: u64) {
-        let mut charging = self.charging.lock().unwrap();
-        if charging.checkpoint == bytes {
-            return;
-        }
-        charging.checkpoint = bytes;
         self.counted(&charging, |_| {});
     }
 
@@ -241,8 +215,7 @@ impl Footprint {
         };
         each(&change);
         let was = self.tally.reserve();
-        let counts = (self.tally.unframed(), self.tally.open(), charging.unflushed);
-        let now = charging.reserve.of_counts(counts).saturating_add(charging.checkpoint);
+        let now = charging.reserve.of(self.tally.unframed(), self.tally.open());
         if now != was {
             each(&|tally| tally.reserving(was, now));
         }
@@ -316,11 +289,8 @@ impl Footprint {
     /// What a write of `len` bytes growing its extent by `grows` is admitted as now: what its
     /// landing adds to it, on its counts as they are ([`Reserve::admitted_onto`]).
     pub fn admitted(&self, len: u64, grows: u64) -> u64 {
-        let (reserve, unflushed) = {
-            let charging = self.charging.lock().unwrap();
-            (charging.reserve, charging.unflushed)
-        };
-        reserve.admitted_onto((self.unframed(), self.open(), unflushed), len, grows)
+        let reserve = self.charging.lock().unwrap().reserve;
+        reserve.admitted_onto((self.unframed(), self.open()), len, grows)
     }
 
     /// Preview the same limits as admission without making a pledge. A concurrent writer
@@ -530,10 +500,7 @@ impl Footprint {
         if opened.openings == 0 {
             opened.files.clear();
             opened.dirs.clear();
-            // Closed, no flush or checkpoint of its is to come.
-            let mut charging = self.charging.lock().unwrap();
-            charging.unflushed = 0;
-            charging.checkpoint = 0;
+            let charging = self.charging.lock().unwrap();
             match opened.forgotten {
                 true => self.counted(&charging, |_| {}),
                 false => self.counted(&charging, |tally| tally.cell(false)),
@@ -553,8 +520,7 @@ impl Footprint {
         opened.dirs.clear();
         let was_open = opened.openings > 0 && !opened.forgotten;
         opened.forgotten = true;
-        // Discharge every remaining count (bytes, unframed, open, open-cell reserve, unflushed,
-        // checkpoint, AND outstanding pledges across self, allotment, global total, and disk) in
+        // Discharge every remaining count (bytes, unframed, open, open-cell reserve, AND outstanding pledges across self, allotment, global total, and disk) in
         // ONE `charging` critical section before setting `charging.forgotten = true`. This prevents
         // both stranded disk pledges when `Pledge::drop` later sees `forgotten` (review 680 #4285,
         // board 15063) and concurrent `MeteredFile::grow` charges slipping in between discharge
@@ -567,8 +533,6 @@ impl Footprint {
         let bytes = self.tally.bytes();
         let open = self.tally.open();
         let pledged = self.tally.pledged();
-        charging.unflushed = 0;
-        charging.checkpoint = 0;
         self.counted(&charging, |tally| {
             if unframed > 0 {
                 tally.reframe(unframed, false);
@@ -762,33 +726,22 @@ impl Drop for StagedReplace {
     }
 }
 
-/// A footprint's allotment, its reserve's rule, and what its reserve counts beside its tally:
-/// which its counts change under.
+/// A footprint's allotment, and its reserve's rule, which its counts change under.
 struct Charging {
     allotment: Option<Arc<Allotment>>,
     reserve: Reserve,
-    /// The bytes the commits whose flush is still to come sealed, which that flush may hold in its
-    /// log's records ([`Footprint::unflushed`]).
-    unflushed: u64,
-    /// What an ephemeral cell's next local checkpoint rewrite may add transiently while both old
-    /// and new `local-checkpoint` files exist on disk ([`Footprint::set_checkpoint`], board 14993).
-    checkpoint: u64,
     /// Set by [`Footprint::forget`] under `charging` so concurrent [`Footprint::allot`] calls
     /// never attach a forgotten footprint back onto an allotment (board 16199).
     forgotten: bool,
 }
 
 /// What a cell's own work, never refused, may still add to its directory for what its guest wrote
-/// (doc-22): its reserve, of its unframed bytes, its extents open, and what its commits sealed
-/// whose flush is still to come, by how its cell frames and seals them. Before its raw file goes, a
-/// byte written raw may be written once more by the commit sealing its extent
-/// (`written::Kind::Copied`, a sparse extent whole, holes and all, so open extents count as far as
-/// they go), once into a log's record by that commit's flush (`Runs::Held`, only when a flush seals
-/// no more than [`crate::Options::held_most`], so never more than that of what is open or sealed
-/// and not flushed), and once framed: in a copy, in a cell kept in the bucket, its commit's copy
-/// framed so too, and the segment's raw bytes whole, dead or alive; in place, in an ephemeral cell
-/// (`Encryption::Sectors`, doc-25), which adds its tags and footers alone. An ephemeral cell's
-/// checkpoints, rewriting its local checkpoint whole, are no byte's: its headroom covers them.
+/// (doc-22): its reserve, of its unframed bytes and its extents open, by how its cell frames and
+/// seals them. Before its raw file goes, a byte written raw may be written once more by the commit
+/// sealing its extent (`written::Kind::Copied`, a sparse extent whole, holes and all, so open extents
+/// count as far as they go), and once framed: in a copy, in a cell kept in the bucket, its commit's
+/// copy framed so too, and the segment's raw bytes whole, dead or alive; in place, in an ephemeral
+/// cell (`Encryption::Sectors`, doc-25), which adds its tags and footers alone.
 /// `local_cell/tests/reserve.rs` holds both rules to what a cell's own work took at random points
 /// of random lives (TASK-539.7, board 14868).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -797,64 +750,45 @@ pub struct Reserve {
     framing: u64,
     /// Sixteenths of a byte for each byte of an extent open: the commit's copy, and its framing.
     sealing: u64,
-    /// The most of what is open a flush holds in its log's records.
-    held: u64,
 }
 
 impl Reserve {
     /// A cell kept in the bucket: framed in copies, its commits' copies too.
-    pub const BUCKET: Self = Self::bucket(256 << 10);
+    pub const BUCKET: Self = Self::bucket();
 
-    /// A cell kept in the bucket whose flushes hold `held_most` bytes in their records at most.
-    pub const fn bucket(held_most: u64) -> Self {
-        Self { framing: 16, sealing: 32, held: held_most }
+    /// A cell kept in the bucket.
+    pub const fn bucket() -> Self {
+        Self { framing: 16, sealing: 32 }
     }
 
-    /// An ephemeral cell whose flushes hold `held_most` bytes in their records at most: framed in
-    /// place, which writes no byte twice; its commits' copies alone.
-    pub const fn ephemeral(held_most: u64) -> Self {
-        Self { framing: 1, sealing: 16, held: held_most }
+    /// An ephemeral cell: framed in place, which writes no byte twice; its commits' copies alone.
+    pub const fn ephemeral() -> Self {
+        Self { framing: 1, sealing: 16 }
     }
 
     /// What a cell's own work may still add for `unframed` bytes and extents open as far as
-    /// `open`, no commit's flush to come.
+    /// `open`.
     pub const fn of(&self, unframed: u64, open: u64) -> u64 {
-        self.of_counts((unframed, open, 0))
-    }
-
-    /// What a cell's own work may still add for `unframed` bytes, extents open as far as `open`,
-    /// and `unflushed` bytes its commits sealed whose flush is still to come.
-    pub const fn of_counts(&self, (unframed, open, unflushed): (u64, u64, u64)) -> u64 {
-        let sixteenths =
-            self.framing.saturating_mul(unframed).saturating_add(self.sealing.saturating_mul(open));
-        let logged = open.saturating_add(unflushed);
-        let held = if logged < self.held { logged } else { self.held };
-        sixteenths.div_ceil(16).saturating_add(held)
+        let framing = self.framing.saturating_mul(unframed);
+        framing.saturating_add(self.sealing.saturating_mul(open)).div_ceil(16)
     }
 
     /// The most a write of `len` bytes growing its extent by `grows` is admitted as, onto any
-    /// cell: as onto one holding nothing unframed, open or unflushed
-    /// ([`Reserve::admitted_onto`]).
+    /// cell: as onto one holding nothing unframed or open ([`Reserve::admitted_onto`]).
     pub const fn admitted(&self, len: u64, grows: u64) -> u64 {
-        self.admitted_onto((0, 0, 0), len, grows)
+        self.admitted_onto((0, 0), len, grows)
     }
 
     /// What a write of `len` bytes growing its extent by `grows` is admitted as, onto a cell
-    /// counting `(unframed, open, unflushed)` ([`Reserve::of_counts`]): what it takes, and what it
-    /// adds to its cell's reserve as it lands. Its file grows by `len`, appended to a segment, or by
-    /// as much as its extent does, holes and all, in a raw file of its own: by the larger at most.
-    /// Counts read racing other writes' landings are older, smaller ones, which this is no less
-    /// for.
-    pub const fn admitted_onto(
-        &self,
-        (unframed, open, unflushed): (u64, u64, u64),
-        len: u64,
-        grows: u64,
-    ) -> u64 {
+    /// counting `(unframed, open)` ([`Reserve::of`]): what it takes, and what it adds to its cell's
+    /// reserve as it lands. Its file grows by `len`, appended to a segment, or by as much as its
+    /// extent does, holes and all, in a raw file of its own: by the larger at most. Counts read
+    /// racing other writes' landings are older, smaller ones, which this is no less for.
+    pub const fn admitted_onto(&self, (unframed, open): (u64, u64), len: u64, grows: u64) -> u64 {
         let landed = if len > grows { len } else { grows };
-        let before = self.of_counts((unframed, open, unflushed));
-        let after = (unframed.saturating_add(landed), open.saturating_add(grows), unflushed);
-        landed.saturating_add(self.of_counts(after).saturating_sub(before))
+        let before = self.of(unframed, open);
+        let after = self.of(unframed.saturating_add(landed), open.saturating_add(grows));
+        landed.saturating_add(after.saturating_sub(before))
     }
 }
 
@@ -1646,7 +1580,7 @@ pub(crate) fn of_host_on(
     // bucket cell does, the most, until its opening says.
     let recorded = footprint.path().and_then(|key| host.cell_dirs.get(key));
     if recorded.is_some_and(|dir| dir.described.ephemeral) {
-        footprint.set_reserve(Reserve::ephemeral(crate::Options::default().held_most));
+        footprint.set_reserve(Reserve::ephemeral());
     }
     footprints.insert(id, footprint.clone());
     drop(ledger);

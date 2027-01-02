@@ -52,7 +52,7 @@ pub struct Described {
     /// nothing writes (doc-18, TASK-476).
     pub version: Option<u64>,
     /// Whether it is an ephemeral cell (doc-25, TASK-698.2): kept on this host's disk alone, its
-    /// closed segments raw, recovered from its local checkpoint ([`crate::LocalCheckpoint`]).
+    /// closed segments raw.
     pub ephemeral: bool,
     /// The fencing token of its placement, if it was placed (TASK-39.7), which takes its head.
     pub token: Option<u64>,
@@ -321,12 +321,12 @@ impl Host {
     }
 
     /// Forgets what this host keeps of the cell of the directory of the key `key`, which is there no
-    /// more: that its bucket may lack commits of it, that it closed short of some, or what a
-    /// hand-over brought of it.
+    /// more: that its bucket may lack commits of it, and the index of those, or that it closed
+    /// short of some.
     fn left(&self, key: &Path) {
         self.unuploaded.remove(key);
         self.lost.remove(key);
-        self.brought.remove(key);
+        self.indexes.remove(key);
     }
 
     /// Has the cell of the directory of the key `key` be at the placement whose fencing token is
@@ -401,18 +401,6 @@ pub fn claim_host_read_only_on(
     LocalCell::claim_read_only(HostDir::new_on(host, path)?, || host.whole_cell_at(path))
 }
 
-/// cladefs: the local checkpoint of the ephemeral cell at `path` on `host`, if it is one (doc-25,
-/// TASK-698.3): what deleting it reads its reference of.
-pub fn host_local_checkpoint_on(
-    host: &Arc<Host>,
-    path: &Path,
-) -> Result<Option<crate::LocalCheckpoint>, Error> {
-    if !host.cell_at(path).ok_or_else(|| no_cell(path))?.ephemeral {
-        return Ok(None);
-    }
-    crate::LocalCheckpoint::read(&HostDir::new_on(host, path)?).map(Some)
-}
-
 /// A cell directory being made, by whoever has this: no one else opens it until its maker says that
 /// its cell is whole ([`MakingDir::made`]). Dropped before that, as a making that fails drops it, or
 /// one whose caller gives up, it is being removed from then on, and its removal owes what the making
@@ -465,28 +453,12 @@ impl MakingDir {
         LocalCell::make_with(&dir, self.described().description(), extra)
     }
 
-    /// [`MakingDir::fill`], of an ephemeral cell, whose state `checkpoint` is, authenticated under
-    /// `encrypting` ([`LocalCell::make_ephemeral`]).
-    pub fn fill_ephemeral(
-        &self,
-        checkpoint: &crate::LocalCheckpoint,
-        encrypting: impl bucket_cell::layout::KeyArg,
-        extra: impl FnOnce(&HostDir) -> Result<(), Error>,
-    ) -> Result<(), Error> {
-        let dir = HostDir::new_on(&self.host, &self.path)?;
-        let description = self.described().description();
-        LocalCell::make_ephemeral(&dir, description, checkpoint, encrypting, extra)
-    }
-
-    /// A hand-over brought all the files that the cell has in the directory ([`crate::handed_over`]),
-    /// and `index` of what of it its bucket lacks, unless it is an ephemeral cell: its openings go by
+    /// A hand-over brought the files that `index` has of the cell to the directory: its openings go by
     /// the index until the cell is open.
-    pub fn brought(&self, index: Option<crate::CellIndex>) -> Result<(), Error> {
+    pub fn brought(&self, index: crate::Index) -> Result<(), Error> {
         let dir = HostDir::new_on(&self.host, &self.path)?;
         crate::layout::create_cell_dirs(&dir, self.described().cell.id)?;
-        if let Some(index) = index {
-            self.host.brought.set(&self.key, Arc::new(index));
-        }
+        self.host.indexes.set(&self.key, Arc::new(index));
         Ok(())
     }
 

@@ -237,14 +237,7 @@ pub trait Dir: Send + Sync + 'static {
     }
 }
 
-/// Maximum size of a WAL `start` (metadata + optional root) or replica `incarnation` file
-/// (board 9316).
-pub const MAX_START_BYTES: u64 = 1 << 20;
-
-/// Maximum size of an ephemeral cell's `local-checkpoint` file (board 9316).
-pub const MAX_LOCAL_CHECKPOINT_BYTES: u64 = 64 << 20;
-
-/// Maximum size of a WAL or replica log file (board 9316).
+/// Maximum size of a backup peer's log of a segment's commits (board 9316).
 pub const MAX_LOG_BYTES: u64 = 128 << 20;
 
 /// Maximum size of a raw open-segment file read whole during recovery (board 9316).

@@ -1235,9 +1235,8 @@ impl<D: Dir> LocalCell<D> {
         // (`LocalCell::commit_locked`), then let go of before any await.
         let waiting = {
             let state = self.state()?;
-            // Closing/closed, it changes nothing: its last segment closes when it is next opened
-            // (review 255 #1384).
-            if state.standing.is_closing() || !state.segments.has_commits(state.epoch) {
+            // Closed, it changes nothing (review 255 #1384).
+            if state.standing.is_closed() || !state.segments.has_commits(state.epoch) {
                 return Ok(None);
             }
             if unless_filling && state.segments.filling() {
@@ -1255,7 +1254,7 @@ impl<D: Dir> LocalCell<D> {
         self.idle.notify(usize::MAX);
         let mut state = Readable::rechecked(locked, self.cell)?;
         // cladefs: and closed while it waited, as before (TASK-83, review 255 #1384).
-        if state.standing.is_closing() {
+        if state.standing.is_closed() {
             return Ok(None);
         }
         let epoch = state.epoch;

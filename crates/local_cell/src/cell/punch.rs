@@ -6,7 +6,7 @@
 //! in them ([`PunchPins`]); and its plans for those closed that its bucket doesn't have yet.
 
 use super::*;
-use crate::layout::LocalPunchTail;
+use super::index::Punched;
 
 /// Maximum segment span (`f_idx - s_idx + 1 <= MAX_PUNCH_SPAN_SEGMENTS`) across which
 /// local hole-punching may punch a dead 1 MiB part in segment `S` based on a free in segment `F`.
@@ -19,7 +19,7 @@ const MAX_PUNCH_SPAN_SEGMENTS: usize = 16;
 pub(crate) const MAX_PUNCHED_EXTENTS: usize = 1 << 16;
 
 /// What was given back of a cell's closed segments that its bucket doesn't have yet (board 17310),
-/// which a hand-over's index says too ([`LocalPunchTail`]).
+/// which a hand-over's index says too ([`Punched`]).
 #[derive(Default)]
 pub(super) struct LocalPunchState {
     punched_through_commit: u64,
@@ -206,7 +206,7 @@ impl LocalPunchState {
     /// What was given back of the segments of a cell brought from another host, as its index says:
     /// `tail`, checked against `wal`, the segments' footers, which are authentic.
     pub(super) fn of_index<F: File>(
-        tail: Option<LocalPunchTail>,
+        tail: Option<Punched>,
         wal: &Wal<u64>,
         found: Option<&bucket_cell::TakenCell>,
         cell: CellId,
@@ -218,7 +218,7 @@ impl LocalPunchState {
         let Some(tail) = tail else { return Ok(local_punch) };
         let cold_acked = found.and_then(|s| s.last_commit).map_or(0, epoch_of);
         // What the bucket has past them, nothing was given back of.
-        if cold_acked < tail.punched_through_commit && wal.segments().len() != 0 {
+        if cold_acked < tail.through && wal.segments().len() != 0 {
             // Build authenticated seal -> free map across `wal.segments()` respecting
             // `MakeVersion` cuts and continuation boundaries (H1a) so tampered or
             // un-gatherable entries are refused.
@@ -256,7 +256,7 @@ impl LocalPunchState {
                 }
             }
             let mut recovered_deps = PunchSpans::default();
-            for &ext in &tail.punched_extents {
+            for &ext in &tail.extents {
                 ensure!(
                     ext.cell == cell.id,
                     "the cell's index gives back foreign cell extent {ext:?} in cell {}",
@@ -272,10 +272,10 @@ impl LocalPunchState {
                         );
                     };
                     ensure!(
-                        free_commit <= tail.punched_through_commit,
+                        free_commit <= tail.through,
                         "the index's punched extent {ext:?} freed at {free_commit} past \
                          punched_through_commit {}",
-                        tail.punched_through_commit
+                        tail.through
                     );
                     recovered_deps.record(seal_idx, free_idx);
                     local_punch.punched_segments.insert(seal_seg);
@@ -290,8 +290,8 @@ impl LocalPunchState {
             // Verify recovered transitive punch chains respect `MAX_PUNCH_SPAN_SEGMENTS`
             // (16 <= IN_FLIGHT/2) so that no un-gatherable chain is taken over (H1a).
             recovered_deps.validate()?;
-            local_punch.punched_through_commit = tail.punched_through_commit;
-            local_punch.punched_extents = tail.punched_extents;
+            local_punch.punched_through_commit = tail.through;
+            local_punch.punched_extents = tail.extents;
         }
         Ok(local_punch)
     }
@@ -305,11 +305,11 @@ impl<D: Dir> LocalCell<D> {
     }
 
     /// What was punched out of its segments' data, if anything was.
-    pub(super) fn punched(&self) -> Option<LocalPunchTail> {
+    pub(super) fn punched(&self) -> Option<Punched> {
         let punch = self.local_punch.lock().unwrap();
-        (punch.punched_through_commit > 0).then(|| LocalPunchTail {
-            punched_through_commit: punch.punched_through_commit,
-            punched_extents: punch.punched_extents.clone(),
+        (punch.punched_through_commit > 0).then(|| Punched {
+            through: punch.punched_through_commit,
+            extents: punch.punched_extents.clone(),
         })
     }
 

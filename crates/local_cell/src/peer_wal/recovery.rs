@@ -16,12 +16,12 @@
 //! that matters, and this host, or another, makes it anew.
 
 use super::{MAX_RECOVERY_BYTES, PeerWalClient, PeerWalError, ReplicaRecord, ReplicaRecords};
+use super::record::{Bytes, LOG_RECORDS, LogHeader, LogRecord, Runs};
 use crate::cell::takeover::Replay;
 use crate::dir::Dir;
 use crate::layout::SegmentId;
 use crate::raw::{RawEncryption, SECTOR};
 use crate::upload::Failure;
-use crate::wal::{Bytes, LOG_RECORDS, LogHeader, LogRecord, Runs};
 use crate::{LocalCell, MAX_LOG_BYTES, MAX_RAW_SEGMENT_BYTES, Opening, Options, Recovering};
 use anyhow::{Context as _, Error, bail, ensure};
 use bucket_cell::keys::Ring;
@@ -65,29 +65,22 @@ impl Takeover<'_> {
     /// cell, as `opening` says the bucket holds it, with every commit past the bucket's that the
     /// peer holds all of. One it holds a part of was answered to nobody, and is dropped.
     ///
-    /// The peer alone says what the cell has past the bucket's end: a log here goes, which may be of
-    /// commits the cell moved on without. Failing, the takeover leaves nothing of the peer's here.
+    /// The peer alone says what the cell has past the bucket's end, whatever this host has of it
+    /// ([`crate::Index`]), which may be of commits the cell moved on without. Failing, the takeover leaves nothing of the peer's here.
     pub async fn open<D: Dir>(
         &self,
-        mut recovering: Recovering<D>,
+        recovering: Recovering<D>,
         options: Options,
         opening: Opening,
     ) -> Result<LocalCell<D>, Failure> {
         let Self { client, cell, epoch, peer, .. } = *self;
         let fenced = client.fence_and_read(cell, epoch, peer).await;
         let records = fenced.map_err(|err| self.refused(err))?;
-        let open = host_fs::blocking_async(|| {
-            if recovering.has_wal() {
-                recovering.drop_wal()?;
-            }
-            recovering.open(options, opening)
-        });
-        let open = open.await?;
+        let recovering = recovering.without_index();
+        let open = host_fs::blocking_async(|| recovering.open(options, opening)).await?;
         if let Err(failure) = self.apply(records, &open).await {
             // Here, awaited: dropped, it would close holding the thread.
-            if let Err(err) = open.close().await {
-                log::warn!("cladefs: closing cell {cell}, its takeover cut short: {err:#}");
-            }
+            open.discard().await;
             return Err(failure);
         }
         Ok(open)

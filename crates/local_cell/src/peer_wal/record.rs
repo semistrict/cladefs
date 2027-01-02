@@ -513,6 +513,14 @@ mod golden {
         }
     }
 
+    /// A length past the record's bytes is refused before anything is allocated for it (board 19107).
+    #[test]
+    fn a_length_past_the_record_is_refused() {
+        let mut bytes = FORMAT.current.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&(1u64 << 50).to_le_bytes());
+        assert!(read_versioned(&bytes).is_err());
+    }
+
     #[test]
     fn every_frozen_version_is_read() {
         formats::golden::check::<Records>(env!("CARGO_MANIFEST_DIR"));

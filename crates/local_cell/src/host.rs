@@ -201,15 +201,9 @@ impl UploadHostMetrics {
     }
 }
 
-/// Most concurrent `LocalCell::flush` disk syncs per host: bounds blocking threads spawned on the
-/// bucket and daemon runtimes when hundreds of cells' uploaders or background flushers flush at
-/// once (board 744, board 2944, sqlite density).
-pub(crate) const FLUSH_TURNS: usize = 32;
-
 /// Explicit per-host state for `local_cell` (board 10962): owns the `bucket_cell::Host`, page
 /// cache, what its cell directories are, their locks/claims, disk footprints, uploader count, bucket
-/// Tokio runtime, durability lag histogram, staged commit buffer budget, unpacked part cache, and
-/// host-wide flush concurrency semaphore.
+/// Tokio runtime, staged commit buffer budget, and unpacked part cache.
 pub struct Host {
     bucket: Arc<bucket_cell::Host>,
     pages: OnceLock<Arc<crate::pages::PageCache>>,
@@ -220,9 +214,7 @@ pub struct Host {
     pub(crate) uploaders: tokio::sync::watch::Sender<usize>,
     pub(crate) bucket_runtime: crate::upload::BucketRuntime,
     pub(crate) bucket_threads: std::sync::atomic::AtomicUsize,
-    pub(crate) durability_lags: Mutex<crate::durability::Lags>,
     unpacked: Arc<crate::framed::Unpacked>,
-    pub(crate) flush_turns: tokio::sync::Semaphore,
     /// cladefs: what its cells' closed openings left, their takings, which their next openings
     /// here go on from.
     pub(crate) takings: crate::takings::Takings,
@@ -232,8 +224,9 @@ pub struct Host {
     pub(crate) unuploaded: crate::unuploaded::Unuploaded,
     /// cladefs: its cells that closed without commits they answered for.
     pub(crate) lost: crate::lost::Lost,
-    /// cladefs: what hand-overs brought of cells, which no opening here had yet ([`Host::bring`]).
-    pub(crate) brought: crate::by_dir::ByDir<Arc<crate::CellIndex>>,
+    /// cladefs: what its closed cells' directories have that their buckets may lack, which their
+    /// next openings here go on from.
+    pub(crate) indexes: crate::by_dir::ByDir<Arc<crate::Index>>,
     /// Host-wide upload lag-wait, segment framing, and commit-seal copy vs. new metrics (board 17254).
     pub(crate) upload_metrics: UploadHostMetrics,
     /// Host-wide active framing concurrency and zstd packer fan-out budget.
@@ -312,14 +305,12 @@ impl Host {
             uploaders: tokio::sync::watch::channel(0).0,
             bucket_runtime: crate::upload::BucketRuntime::new(),
             bucket_threads: std::sync::atomic::AtomicUsize::new(0),
-            durability_lags: Mutex::new(crate::durability::Lags::new()),
             unpacked,
-            flush_turns: tokio::sync::Semaphore::new(FLUSH_TURNS),
             takings: crate::takings::Takings::default(),
             makings: crate::takings::Makings::default(),
             unuploaded: crate::unuploaded::Unuploaded::default(),
             lost: crate::lost::Lost::default(),
-            brought: crate::by_dir::ByDir::default(),
+            indexes: crate::by_dir::ByDir::default(),
             upload_metrics: UploadHostMetrics::default(),
             framing: crate::framing::FramingBudget::new(),
             lease_open: Mutex::new(LeaseOpen::default()),
@@ -506,7 +497,9 @@ impl Host {
     /// cladefs: the cell in the directory at `cell_dir`, looked at while nobody had it open, has no
     /// commits here that its bucket lacks, or is this host's no more.
     pub fn strike_closed(&self, cell_dir: &Path) {
-        self.unuploaded.remove_closed(&crate::by_dir::key(cell_dir));
+        let key = crate::by_dir::key(cell_dir);
+        self.unuploaded.remove_closed(&key);
+        self.indexes.remove(&key);
     }
 
     /// cladefs: the cell in the directory at `cell_dir`, if it is one of [`Host::unuploaded`] whose
@@ -527,11 +520,6 @@ impl Host {
     /// directories here still, and not gone on from since.
     pub fn all_lost_commits(&self) -> Vec<crate::LostCommits> {
         self.lost.all().into_iter().map(|(_, lost)| lost).collect()
-    }
-
-    /// How long this host's cells' commits waited to be made durable.
-    pub fn durability_lags(&self) -> crate::durability::Lags {
-        crate::durability::durability_lags_on(self)
     }
 
     /// This host's bucket Tokio runtime.

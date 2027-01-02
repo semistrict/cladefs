@@ -231,7 +231,7 @@ impl VersionSource {
         kind: bucket_cell::cell::Kind,
         mut inheriting: keys::Inheriting,
         on: lifecycle::OnHost,
-    ) -> Result<(crate::LocalCheckpoint, Arc<Ring>), Failure> {
+    ) -> Result<(), Failure> {
         failing!("upload::forked_ephemeral");
         let at = &self.at;
         let sealing = at.sealing.lock().unwrap().clone();

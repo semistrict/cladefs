@@ -2170,10 +2170,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     }
                     return None;
                 }
-                // The cell is in memory from here on, which has all that the index had.
-                if let Some((host, dir)) = self.on_host() {
-                    host.brought.remove(dir);
-                }
                 Some(writer)
             }
             Err(err) => {
@@ -2870,9 +2866,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 self.options.force_drop_wal || head::peer_lost(&**bucket, &found).await?;
             head::check_takeable(cell, &found, placement, recovering.kind())?;
             self.options.still.check(&found, self.options.copy)?;
-            // A hand-over's directory has all that the bucket lacks of a cell whose head names it:
-            // none but its writer, and its backup peer of that writer's commits, added any since.
-            let whole = recovering.is_brought() && found.is_in(self.options.copy);
+            // What a cell closed here left, or a hand-over brought here, is all that the bucket lacks
+            // of a cell whose head names this directory still: none but its writer, and its backup peer of that writer's commits, added any since.
+            let whole = recovering.is_indexed() && found.is_in(self.options.copy);
             // Refuse WAL-level cells BEFORE key unwrap and BEFORE `head::take` on hosts without
             // Peer WAL enabled so a non-WAL host never fences a live writer before failing.
             let is_wal_cell = self.options.fsync == bucket_cell::layout::Fsync::Wal
@@ -2912,40 +2908,13 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 false => {
                     let keys = CellKeys::to_take(cell, &found, kms.clone(), holder);
                     let ring = keys::ring(&**bucket, &keys, cell, &found, true).await?;
-                    // Of a record, walked past its newest state's end only for a log here to
-                    // check against what the take will freeze; else its freeze walks once (doc-33, Take
-                    // step 2), and the writer recovers on from the state's end.
+                    // To its newest state's end: the take freezes what comes past it (doc-33, Take
+                    // step 2), and the writer recovers on from there.
                     let (origin, named) = (found.origin(), Some(found.clone()));
-                    let recovered = match recovering.has_wal() {
-                        true => {
-                            bucket_cell::recovery::recover_under_from(
-                                &**bucket, cell, origin, named, &ring,
-                            )
-                            .await?
-                        }
-                        false => {
-                            bucket_cell::recovery::recover_under_named(
-                                &**bucket, cell, origin, named, &ring,
-                            )
-                            .await?
-                        }
-                    };
-                    // Where the writer's chain would go: the log's restamping, not looked at here.
-                    // cladefs: refused here only on a head this host may act on (doc-33, Trusting a
-                    // state): no take mid-way, its record read again after the walk unchanged. A take
-                    // mid-way freezes its epoch before segments of it that land late, which the walk
-                    // finds though they stay nothing ("Late writes stay nothing"), and so may a take
-                    // landing during the walk: the cell's history may follow the log yet, which
-                    // refusing here would have dropped (board 16567). Else left to the opening's own
-                    // check, on its taking once counted ([`Recovering::open`]).
-                    let chain = Chain::new(cell, 0, recovered.end(), 0);
-                    let head = recovered.head.clone().unwrap_or_else(|| found.clone());
-                    if !recovering.follows(&TakenCell::of(head, &recovered.state, chain))
-                        && found.trusted()
-                        && unchanged_since(&**bucket, cell, &read).await?
-                    {
-                        return Err(Failure::from(bucket_cell::Error::Diverged));
-                    }
+                    let recovered = bucket_cell::recovery::recover_under_named(
+                        &**bucket, cell, origin, named, &ring,
+                    )
+                    .await?;
                     (Some(recovered), Some(ring))
                 }
                 true => (None, None),
@@ -3208,15 +3177,12 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 takeover.open(recovering, options, opening).await?
             }
             _ => {
-                host_fs::blocking_async(|| {
-                    if self.options.force_drop_wal {
-                        // Explicit force-drop: discard any stale local WAL files so force-dropped
-                        // commits never resurrect on reopen.
-                        recovering.drop_wal()?;
-                    }
-                    recovering.open(options, opening)
-                })
-                .await?
+                // Force-dropped, the cell goes on without what this host has past the bucket's too.
+                let recovering = match self.options.force_drop_wal {
+                    true => recovering.without_index(),
+                    false => recovering,
+                };
+                host_fs::blocking_async(|| recovering.open(options, opening)).await?
             }
         };
         let open_cell = Arc::new(open_cell);
@@ -3225,7 +3191,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             .map_err(|err| Failure::Local(Arc::new(err.context("reading local commit"))))?;
 
         if is_wal {
-            open_cell.enable_peer_wal_capture();
+            open_cell.enable_capture();
             self.wal_active.store(true, std::sync::atomic::Ordering::Release);
         }
 

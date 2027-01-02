@@ -8,27 +8,21 @@
 //! no file says it.
 //!
 //! A cell's framed files, its closed segments' and its large extents', say they are encrypted in
-//! their trailers (`extent_frame::Encryption`), and its segments' logs are headed [`LOG_MAGIC`]: a
-//! framed file whose trailer's encryption is of kind 0 (`extent_frame::in_the_clear`), and a log
-//! headed [`CLEAR_LOG_MAGIC`], are in the clear, as cells wrote them before every cell was
+//! their trailers (`extent_frame::Encryption`): a framed file whose trailer's encryption is of kind
+//! 0 (`extent_frame::in_the_clear`) is in the clear, as cells wrote them before every cell was
 //! encrypted (TASK-411.28), which no reader reads now. Raw files (open segments, open large
 //! extents) say nothing: encrypted, they are as random bytes (TASK-411.5), which only a search for
 //! what was written in them tells from the clear.
 
 use crate::dir::{Dir, File as _, not_found};
-use crate::layout::{EXTENTS, LOGS, SEGMENTS, SPARE, parse_number};
-use crate::wal::LOG_MAGIC;
+use crate::layout::{EXTENTS, SEGMENTS, parse_number};
 use extent_frame::{Frame, TRAILER};
 use std::io;
-
-/// What a segment's log in the clear was headed (TASK-411.5), before every cell was encrypted
-/// (TASK-411.28): no segment's log now.
-pub const CLEAR_LOG_MAGIC: &[u8; 8] = b"FXLOG\0\0\x02";
 
 /// What [`on_disk`] found of a cell directory.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OnDisk {
-    /// How many of its framed files and logs it read, each by its trailer or header.
+    /// How many of its framed files it read, each by its trailer.
     pub read: usize,
     /// Those in the clear.
     pub clear: Vec<ClearFile>,
@@ -39,15 +33,13 @@ pub struct OnDisk {
 pub struct ClearFile {
     /// Its path in the cell directory.
     pub path: String,
-    /// What it is: a framed segment, a framed extent, or a segment's log.
+    /// What it is: a framed segment, or a framed extent.
     pub what: &'static str,
 }
 
-/// What of the cell in `dir` is in the clear: its framed segments and extents whose trailers say
-/// so, and its segments' logs headed so. A file
-/// gone as it is read, as a cell being served renames and removes its files, is skipped, and so
-/// is a log too short to have its header yet; a framed file whose trailer doesn't parse is an
-/// error, naming it.
+/// What of the cell in `dir` is in the clear: its framed segments and extents whose trailers say so.
+/// A file gone as it is read, as a cell being served renames and removes its files, is skipped; a
+/// framed file whose trailer doesn't parse is an error, naming it.
 pub fn on_disk(dir: &impl Dir) -> io::Result<OnDisk> {
     let mut found = OnDisk::default();
     for (kind, what) in [(SEGMENTS, "a framed segment"), (EXTENTS, "a framed extent")] {
@@ -59,26 +51,13 @@ pub fn on_disk(dir: &impl Dir) -> io::Result<OnDisk> {
             }
         }
     }
-    for path in files(dir, LOGS)? {
-        let mut magic = [0; LOG_MAGIC.len()];
-        match dir.open(&path, false).and_then(|file| file.read_at(&mut magic, 0)) {
-            Ok(()) => {}
-            Err(err) if not_found(&err) || err.kind() == io::ErrorKind::UnexpectedEof => continue,
-            Err(err) => return Err(err),
-        }
-        found.read += 1;
-        if &magic == CLEAR_LOG_MAGIC {
-            found.clear.push(ClearFile { path, what: "a segment's log" });
-        }
-    }
     Ok(found)
 }
 
 /// The paths of the files of each cell's directory of `kind` in `dir` (`<kind>/<cell>/<file>`)
-/// named by numbers, as segments', extents' and logs' are, or spare logs (`spare-<number>`): not a
-/// framed file being made durable (`framing-`), whole only once renamed.
+/// named by numbers, as segments' and extents' are: not a framed file being written (`framing-`).
 fn files(dir: &impl Dir, kind: &str) -> io::Result<Vec<String>> {
-    let numbered = |name: &str| parse_number(name.strip_prefix(SPARE).unwrap_or(name)).is_some();
+    let numbered = |name: &str| parse_number(name).is_some();
     let mut files = Vec::new();
     for cell in listed(dir, kind)? {
         if parse_number(&cell).is_none() {

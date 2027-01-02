@@ -5,8 +5,7 @@
 //! The cell. See the crate's docs.
 
 use crate::cell_dirs::Described;
-use crate::dir::{Dir, File, not_found, read_file};
-use crate::durability::{Due, Durability, FileSyncs, Syncs};
+use crate::dir::{Dir, File, not_found};
 use crate::extents::{Entry, Extents, Sparse};
 use crate::footprint::{Footprint, Pledge};
 use crate::framed::{Aligned, Framed, Located, Packed, Source, read_aligned};
@@ -14,28 +13,24 @@ use crate::framing::{self, Look, Seen};
 use crate::held::{HeldParts, Hold};
 use crate::kept::{self, Kept, KeptExtents};
 use crate::layout::{
-    Change, Data, Description, EXTENTS, Extent, FileKey, LOGS, OPEN_EXTENTS, Piece, Place,
-    SEGMENTS, SegmentId, add_piece, cell_dir, create_cell_dirs, extent_path, files_of,
-    list_numbers, log_path, numbered_path, open_extent_path, open_segment_path, segment_path,
-    spare_path,
+    Change, Data, Description, EXTENTS, Extent, Piece, Place, SEGMENTS, SegmentId, add_piece,
+    cell_dir, create_cell_dirs, extent_path, open_extent_path, open_segment_path, segment_path,
 };
 use crate::pool::{Turn, spawn_turns};
 use crate::raw::{RawEncryption, RawFile};
 use crate::seals;
 use crate::segments::{
-    self, Behind, LogInit, PreparedOpen, SECTOR, Segments, Unframed, Unsectored,
+    self, Behind, PreparedOpen, SECTOR, Segments, Unframed, Unsectored,
 };
 use crate::shared::SharedLock;
 use crate::state::{
     Framing, Gate, Granted, Holding, Job, Life, Locked, OwnFiles, Packing, Readable, Reader, Space,
-    Standing, State, StateSnapshot, Uncommitted, Unreferenced, Writable,
+    Standing, State, StateSnapshot, Uncommitted, Writable,
 };
 use crate::sync::{AsyncMutex, AsyncMutexGuard, Event, Mutex, rules};
-use crate::timings::{self, Flush, Waits};
+use crate::queue::{Queue, Queued};
+use crate::timings;
 use crate::uploads::Closed;
-use crate::wal::{
-    LOG_HEADER, LogRecord, Queue, Queued, Recovered, Runs, SegmentLog, StartFile, log_salt,
-};
 use crate::written;
 use anyhow::{Context as _, Error, anyhow, bail, ensure};
 use base32_id::Short;
@@ -51,11 +46,11 @@ use extent_frame::segment::{CellId, Chain, Contents, Footer, Location, NewVersio
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+pub(crate) mod capture;
 mod commit;
 pub(crate) mod ephemeral;
-mod flush;
 mod framer;
 mod handoff;
 pub(crate) mod index;
@@ -64,7 +59,8 @@ mod punch;
 pub(crate) mod takeover;
 mod write;
 
-pub use ephemeral::{EphemeralOpening, LocalCheckpoint, Parent};
+pub use ephemeral::EphemeralOpening;
+use index::{Index, keep_indexed};
 pub use punch::PunchPins;
 use punch::{LocalPunchState, ReadPins};
 
@@ -79,42 +75,6 @@ pub struct NoSpace;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("a version of a cell holding changes since its last commit")]
 pub struct NotQuiescent;
-
-/// cladefs: why a cell's last commits aren't local ([`LocalCell::flush_commits`],
-/// [`LocalCell::try_close`]).
-#[derive(Debug, thiserror::Error)]
-pub enum LastFlushError {
-    /// Its disk refuses them as it may for a moment ([`is_transient_io`]): the cell, closing or
-    /// not, holds them and its directory still. Ask again.
-    #[error("the extent store's last commits are not local yet")]
-    NotYet(#[source] Error),
-    /// For good: a cell that was closing is closed, without what the error says.
-    #[error("the extent store's last commits")]
-    Failed(#[source] Error),
-}
-
-impl LastFlushError {
-    /// What went wrong, whether or not for good.
-    pub fn into_cause(self) -> Error {
-        match self {
-            Self::NotYet(cause) | Self::Failed(cause) => cause,
-        }
-    }
-}
-
-/// cladefs: what a cell closing does with last commits that its disk refuses.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LastFlush {
-    /// Closes without them, telling its caller alone, who answered nobody for them
-    /// ([`LocalCell::close`]).
-    Tell,
-    /// Closes without them, its host remembering that they are lost
-    /// ([`LocalCell::close_without`]).
-    Lose,
-    /// Stays closing, to be closed again, if the disk may take them yet; else loses them
-    /// ([`LocalCell::try_close`]).
-    KeepForRetry,
-}
 
 /// The error of a capacity smaller than what the cell holds: its extents' bytes, and those that
 /// writes in progress may add.
@@ -184,10 +144,6 @@ pub struct Options {
     /// one open until its commit, past which an extent written large goes to segments
     /// (board 12555).
     pub open_files: usize,
-    /// cladefs: the most bytes of runs a flush's commits seal for their records to hold them, and
-    /// the flush to sync its logs alone (`wal::LogRecord`, TASK-301): what a guest's journal, or
-    /// a database's transaction, commits at a time, not a bulk load's.
-    pub held_most: u64,
 }
 
 impl Options {
@@ -208,16 +164,9 @@ impl Default for Options {
             segment_age: Duration::from_secs(60),
             large_extent: 4 << 20,
             open_files: 64,
-            held_most: 256 << 10,
         }
     }
 }
-
-/// cladefs: the most bytes of runs a flush's commits seal for their records to check them with
-/// `Runs::Checked` (reading them back and CRCing them so raw-file sync and log append run at once,
-/// TASK-301); above this, reading gigabytes back from disk takes seconds to save one sequential
-/// `fsync`, so the flush takes the `Runs::Synced` path instead (board 11380).
-const CHECKED_MOST: u64 = 8 << 20;
 
 /// What a cell holds, as doc-4's `INFO` reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -297,15 +246,6 @@ pub struct LocalCell<D: Dir> {
     snapshot: Arc<StateSnapshot>,
     /// Held by a commit.
     committing: AsyncMutex<()>,
-    /// When its commits are durable: those ordered that no flush has taken yet, oldest first, for
-    /// [`LocalCell::flush`] to make durable, and the last that is.
-    durability: Arc<SharedLock<Mutex<Durability<Pending<D::File>>>>>,
-    /// Held by a flush: commits become durable in order. cladefs: and the logs flushes append
-    /// records to, of the open segment, and of those closed since whose commits wait (TASK-165.9).
-    flushing: AsyncMutex<Logs<D::File>>,
-    /// cladefs: the start of its write-ahead log, written as segments are acknowledged, before
-    /// their files leave (TASK-165.9).
-    start: SharedLock<Mutex<StartFile>>,
     /// cladefs: the host's cache of the bucket's objects, if it has one: what the bucket
     /// acknowledged of the cell's goes into it (TASK-165.8).
     cache: Option<Arc<Cache>>,
@@ -314,7 +254,7 @@ pub struct LocalCell<D: Dir> {
     held: Arc<HeldParts>,
     /// Notified when the open segment has no write in progress, and when it closed: what
     /// [`LocalCell::close_now`] and the writes it holds up wait for; cladefs: and as each framing
-    /// of a segment ends, which flushes, the uploader, forks and the cell's closing wait for.
+    /// of a segment ends, which the uploader, forks and the cell's closing wait for.
     idle: Arc<Event>,
     /// Optional uploader wakeup notified whenever a closed segment finishes writing its framed
     /// file, so closed segments upload immediately without waiting for the open-segment interval.
@@ -325,38 +265,27 @@ pub struct LocalCell<D: Dir> {
     /// Set when the cell is closing or its uploader is stopping so background framing retries
     /// terminate instead of holding up shutdown (board 15015, review 245).
     stop_retries: Arc<std::sync::atomic::AtomicBool>,
-    /// cladefs: of an ephemeral cell, its local checkpoint as it stands, and what its next
-    /// checkpoint covers (doc-25, TASK-698.2): held by a checkpoint, one at a time.
-    ephemeral: Option<std::sync::Mutex<ephemeral::Ephemeral>>,
-    /// Ephemeral runs `(segment_number, offset, len)` already punched on disk by `give_back`
-    /// since the last checkpoint reconciled them, so deferred punches stay in every subsequent
-    /// `LocalCheckpoint::punch` until punched (board 5432).
-    ephemeral_punched: std::sync::Mutex<BTreeSet<(u64, u64, u64)>>,
+    /// cladefs: whether it is an ephemeral cell's (doc-25, TASK-698.2).
+    ephemeral: bool,
     /// Per-segment active read pins for ephemeral cells and punched bucket-backed cells so
     /// hole punches defer on segments with in-flight located reads (board 15828, board 17310).
     punch_pins: Arc<PunchPins>,
-    /// True when this cell is bucket-backed, enabling local `Encryption::Sectors` framing + `local-punch` EBS hole-punching (board 17310).
+    /// Whether dead parts of its closed segments are given back to the host's disk before its bucket
+    /// has the segments, as a bucket-backed cell's are (board 17310).
     local_punch_enabled: bool,
-    /// Persistent `local-punch` state tracking dead extents punched out of closed un-uploaded
-    /// `Encryption::Sectors` segments before S3 upload (board 17310).
+    /// What of them was given back so.
     local_punch: std::sync::Mutex<LocalPunchState>,
     /// cladefs: the simulated host incarnation this cell was opened on, so dropping it as its
     /// host dies skips `close()` just as a killed process does (doc-24, board 16323).
     incarnation: node_local::Incarnation,
-    /// When `true` (`Fsync::Wal` Peer WAL cells), `flush` writes `Runs::Held` records without
-    /// local `fdatasync` and stages [`crate::peer_wal::ReplicaRecord`]s into `peer_wal_outbox`
-    /// for replication to the active backup peer.
-    peer_wal_capture: std::sync::atomic::AtomicBool,
     /// The cell is taking the commits that a lost writer's backup peer holds ([`takeover`]): nobody
-    /// has it yet, and the peer keeps them until the bucket has them, so a flush waits for no disk;
-    /// closed meanwhile, the cell leaves nothing of them.
+    /// has it yet, and closed meanwhile, it leaves nothing of them.
     taking_over: std::sync::atomic::AtomicBool,
-    /// Pending [`crate::peer_wal::ReplicaRecord`]s captured during `flush` and awaiting shipment
-    /// to the active backup peer (pruned as S3 acknowledges commits).
+    /// Held while the records of commits are made for the cell's backup peer, in their order
+    /// ([`LocalCell::capture`]): the log that they go in.
+    capturing: AsyncMutex<capture::Log>,
+    /// Those made, and not sent to the peer yet (pruned as the bucket acknowledges commits).
     peer_wal_outbox: std::sync::Mutex<crate::peer_wal::Outbox>,
-    /// cladefs: told as each commit is ordered ([`LocalCell::listen_ordered`]): what a daemon's
-    /// flusher of an idle cell sleeps on, with no timer (board 16889).
-    ordered: event_listener::Event,
 }
 
 /// How one bucket-acknowledged upload unit maps back to local WAL segment number(s) in
@@ -458,29 +387,9 @@ impl<D: Dir> Drop for CapacityGrowth<D> {
     }
 }
 
-/// What a commit ordered but not yet durable leaves for the flush that makes it durable.
-struct Pending<F> {
-    /// The files whose data it refers to, and the directories whose entries changed, to sync.
-    syncs: Syncs<F>,
-    /// cladefs: its contents, the local segment whose log its record is to be appended to, and
-    /// that segment's bucket segment number on the writer's chain (for fast WAL large-write
-    /// pre-upload, doc-29).
-    records: Vec<(SegmentId, u64, Contents)>,
-    /// The files of the cell's alone it made unreferenced ([`Unreferenced::doomed`]): they go
-    /// once it is durable.
-    doomed: Vec<String>,
-    /// cladefs: the files of the segments acknowledged in the bucket it let go of, with their keys
-    /// there if they are the objects there: they leave for the host's cache with its flush
-    /// (TASK-165.8).
-    leaving: Vec<(String, Option<String>)>,
-    /// cladefs: the segments opened whose raw files' and logs' entries its syncs make durable
-    /// (`Segments::take_syncs`, TASK-369).
-    entries: BTreeSet<SegmentId>,
-}
-
 /// cladefs: whether `err` is a transient host resource or I/O failure (`ENOSPC`, `EDQUOT`,
 /// `EMFILE`, `ENFILE`, `ENOMEM`, `ENOBUFS`, `EAGAIN`, or `EIO`; board 15015, hotbed question 666)
-/// that should be returned to the caller and retried on the next commit/flush/framing rather than
+/// that should be returned to the caller and retried on the next commit or framing rather than
 /// poisoning the open cell (`Standing::Failed`).
 ///
 /// Safe for `EIO` too because `local_cell` opens files `O_DIRECT` and keeps dirty pages in its own
@@ -504,56 +413,9 @@ pub(crate) fn is_eio_io(error: &Error) -> bool {
         .any(|err| err.raw_os_error() == Some(libc::EIO))
 }
 
-/// How often background framing and durable syncing try again what the host refuses before what
+/// How often background framing tries again what the host refuses before what
 /// waits for it is told (board 15015): they go on trying (`Framer::again`).
 const MAX_FRAMING_RETRIES: u32 = 20;
-
-/// cladefs: the bytes what a flush took sealed, its footprint's reserve covering what the flush
-/// may hold of them in its log's records until it goes: the flush done, or failed permanently
-/// (doc-22, board 14868). On a transient flush failure where the commits are put back in
-/// `Durability`, [`Flushing::keep`] leaves the reserve charged until a retry finishes (board 15015).
-struct Flushing<'a> {
-    footprint: Option<&'a Arc<Footprint>>,
-    sealed: u64,
-}
-
-impl<'a> Flushing<'a> {
-    fn of<F>(footprint: Option<&'a Arc<Footprint>>, commits: &[Pending<F>]) -> Self {
-        let sealed = commits.iter().map(|pending| sealed_bytes(&pending.records)).sum();
-        Self { footprint, sealed }
-    }
-
-    /// Leaves the unflushed reserve charged because the commits were re-queued for retry.
-    fn keep(mut self) {
-        self.footprint = None;
-    }
-}
-
-impl Drop for Flushing<'_> {
-    fn drop(&mut self) {
-        if let Some(footprint) = self.footprint {
-            footprint.unflushed(self.sealed, false);
-        }
-    }
-}
-
-/// cladefs: the bytes of the runs a commit, recorded as `records`, sealed.
-fn sealed_bytes(records: &[(SegmentId, u64, Contents)]) -> u64 {
-    records.iter().map(|(_, _, contents)| LogRecord::run_bytes(contents)).sum()
-}
-
-/// cladefs: the logs a flush appends commits' records to, by their segments ([`LocalCell::flush`]).
-/// cladefs: what flushes keep between them: the logs they append commits' records to, by their
-/// segments, and the raw files a flush holding its commits' runs left unsynced, which the next
-/// flush syncing data syncs too (TASK-301): a commit that seals nothing, as one setting the
-/// capacity, takes a raw file's sync, which a later commit's data written to it needs.
-struct Logs<F> {
-    by_segment: BTreeMap<SegmentId, SegmentLog<F>>,
-    unsynced: Syncs<F>,
-    /// Segments whose log files were created by `ensure_logs` and whose `logs/` directory entry
-    /// still awaits a successful `dir.barrier()` before `log_entries_synced` (board 15015).
-    unsynced_log_entries: Vec<SegmentId>,
-}
 
 /// A write in progress (see [`LocalCell::begin_write`]): its data goes to its file, by
 /// [`Write::write`], or by a caller's own I/O of what [`Write::stored`] gives. Dropping it before
@@ -609,7 +471,7 @@ impl<D: Dir> Write<'_, D> {
         written::wrote(written::Kind::Raw, self.len as usize);
         // cladefs: what was written to the open segment, its writing back begun once a MiB or more
         // waits, and waited for once more than WRITTEN_BEHIND_MOST is begun: holding no lock
-        // (TASK-221). Failing, it is the flush's sync that fails.
+        // (TASK-221). Failing, its pages wait in memory, to be written back again.
         if let Some(behind) = self.cell.finish_write(&mut self) {
             run_write_behind(behind);
         }
@@ -645,7 +507,7 @@ impl<D: Dir> Drop for Write<'_, D> {
     }
 }
 
-/// Phase at which [`LocalCell::write_and_commit_ordered_deferred`] failed so callers can distinguish
+/// Phase at which [`LocalCell::write_and_commit_deferred`] failed so callers can distinguish
 /// write-side errors (such as [`SealedExtent`]) from commit-side errors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WriteCommitPhase {
@@ -653,7 +515,7 @@ pub enum WriteCommitPhase {
     Commit,
 }
 
-/// Deferred page-cache write-behind work produced by [`LocalCell::write_and_commit_ordered_deferred`].
+/// Deferred page-cache write-behind work produced by [`LocalCell::write_and_commit_deferred`].
 ///
 /// Running this after durability + guest wakeup (`on_durable`) keeps synchronous `raw.write_back`
 /// waits off the `fsync` critical path for both `Fsync::Ordered` and `Fsync::Wal`.
@@ -667,10 +529,10 @@ impl<F: File> WriteBehind<F> {
     }
 }
 
-/// Outcome of [`LocalCell::write_and_commit_ordered_deferred`].
+/// Outcome of [`LocalCell::write_and_commit_deferred`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WriteCommitResult {
-    /// Epoch of the commit just ordered.
+    /// Epoch of the commit just made.
     pub epoch: u64,
     /// True iff `extent` was not open before this call, was written exclusively from offset 0 with
     /// the caller's slices, and was sealed immediately in `epoch` with no concurrent writers.
@@ -712,27 +574,6 @@ fn place_of(entry: Entry<'_>) -> Place {
         },
         Data::Own => Place::Own,
         Data::Bucket(location) => Place::Bucket(location.clone()),
-    }
-}
-
-/// cladefs: ends the framing of segment `number`, `framed` saying how
-/// ([`LocalCell::frame_behind`]), in `state`: the segment is read from its framed file from now on,
-/// durable, its raw file going once the commits its footer names are durable; or its framing
-/// failed, writing the framed file or making it durable, and the cell with it, as it is ahead of
-/// its files.
-fn framing_ended<F: File>(
-    state: &mut State<F>,
-    number: SegmentId,
-    framed: Result<Arc<Framed<F>>, &Error>,
-) {
-    match framed {
-        Ok(framed) => state.segments.framed(number, framed),
-        Err(error) => {
-            log::error!("extent store: framing segment {number:?}: {error:#}");
-            let error = anyhow!("framing segment {number:?}: {error:#}");
-            state.fail(&error);
-            state.segments.framing_failed(number, format!("{error:#}"));
-        }
     }
 }
 
@@ -789,10 +630,9 @@ enum StagedOwn<F> {
     FromPieces { extent: ExtentId, size: u64, old_pieces: Vec<Piece>, path: String },
 }
 
-/// Maximum pending unsynced/unframed segments allowed when framing or durable segment syncing is
-/// backed up on a transient OS error before commit admission and the framing worker apply
-/// backpressure (review 255 #1392, review 256 #1397/#1399).
-const MAX_PENDING_DURABLE_SEGMENTS: usize = 4;
+/// How many framings may wait, the host refusing them for now, before no commit is made to add to
+/// them (review 255 #1392, review 256 #1397/#1399).
+const MAX_REFUSED_FRAMINGS: usize = 4;
 
 /// Result of `LocalCell::take_closed_or_pending`: distinguishes segments actively being framed on
 /// a background thread from caller-thread framing work deferred after a transient OS error
@@ -893,17 +733,16 @@ impl Opening {
     }
 }
 
-/// cladefs: a cell directory, taken for this process and claimed for its opening, its write-ahead
-/// log recovered from it ([`LocalCell::recover`]), to be opened as what the bucket holds of its
-/// cell says ([`Recovering::open`]): its cell's writer takes the head meanwhile, and recovers it.
+/// cladefs: a cell directory, taken for this process and claimed for its opening
+/// ([`LocalCell::recover`]), to be opened as what the bucket holds of its cell says
+/// ([`Recovering::open`]): its cell's writer takes the head meanwhile, and recovers it.
 pub struct Recovering<D: Dir> {
     dir: Arc<D>,
     taken: Arc<TakenDir<D>>,
     claim: Claim<D>,
     file: Described,
-    wal: Recovered,
-    /// Whether `wal` is as a hand-over's index has it ([`index::CellIndex`]), not as the directory does.
-    brought: bool,
+    /// What the directory has of the cell, if it has anything.
+    index: Option<Arc<Index>>,
     /// Owning bucket's live storage ratchet, when known from `Bucket::ratchet_shared`
     /// (board 15225).
     bucket_ratchet: Option<Arc<formats::Ratchet>>,
@@ -956,12 +795,12 @@ struct Assembled<D: Dir> {
     queue: Queue,
     version: bool,
     cuts: BTreeMap<u64, NewVersion>,
-    start_file: StartFile,
+    /// The files in its directory that nothing refers to, and that the host refused to remove.
+    unreferenced: Vec<String>,
     cache: Option<Arc<Cache>>,
     held: Option<Arc<HeldParts>>,
     keys: Arc<Ring>,
-    ephemeral: Option<ephemeral::Ephemeral>,
-    checkpoint_bytes: u64,
+    ephemeral: bool,
     bucket_ratchet: Option<Arc<formats::Ratchet>>,
     local_punch_enabled: bool,
     local_punch: LocalPunchState,
@@ -996,30 +835,22 @@ impl<D: Dir> LocalCell<D> {
             queue,
             version: at_version,
             cuts,
-            start_file,
+            unreferenced,
             cache,
             held,
             keys,
             ephemeral,
-            checkpoint_bytes,
             bucket_ratchet,
             local_punch_enabled,
             local_punch,
         } = assembled;
         // cladefs: its footprint reserves for its own work as it frames and seals: in place, if it
-        // is ephemeral (doc-22, board 14868), plus its local checkpoint rewrite (board 14993).
+        // is ephemeral (doc-22, board 14868).
         if let Some(footprint) = dir.footprint() {
-            footprint.set_reserve(match ephemeral.is_some() {
-                true => crate::footprint::Reserve::ephemeral(options.held_most),
-                false => crate::footprint::Reserve::bucket(options.held_most),
+            footprint.set_reserve(match ephemeral {
+                true => crate::footprint::Reserve::ephemeral(),
+                false => crate::footprint::Reserve::bucket(),
             });
-            if ephemeral.is_some() {
-                let growth =
-                    queue.checkpoint_growth().saturating_add(segments.pending_checkpoint_growth());
-                footprint.set_checkpoint(bucket_cell::host_disk::counted(
-                    checkpoint_bytes.saturating_add(growth),
-                ));
-            }
         }
         let mut uncommitted = Uncommitted::default();
         // cladefs: a cell saying no capacity has the cell's, which its next commit sets in it
@@ -1060,20 +891,16 @@ impl<D: Dir> LocalCell<D> {
                     uncommitted,
                     gate: Gate::default(),
                     segments,
-                    own_files: OwnFiles::new(
-                        cell.id,
-                        own_sizes,
-                        (options.open_files, keys.clone()),
-                    ),
-                    unreferenced: Unreferenced::default(),
+                    own_files: OwnFiles::new(own_sizes, options.open_files, keys.clone()),
+                    unreferenced,
                     wal: queue,
+                    capture: None,
                     version: at_version,
                     kept: KeptExtents::default(),
                     standing: Standing::Open,
                     deferred: Vec::new(),
                     framing: Framing::default(),
                     granted: None,
-                    checkpoint_bytes,
                     snapshot: Arc::clone(&snapshot),
                     #[cfg(any(test, feature = "audit"))]
                     replay,
@@ -1081,35 +908,20 @@ impl<D: Dir> LocalCell<D> {
             )),
             snapshot,
             committing: AsyncMutex::new("store commit", ()),
-            durability: Arc::new(SharedLock::new(
-                "store durability",
-                Mutex::new(Durability::new(epoch)),
-            )),
-            flushing: AsyncMutex::new(
-                "store flush",
-                Logs {
-                    by_segment: BTreeMap::new(),
-                    unsynced: Syncs::default(),
-                    unsynced_log_entries: Vec::new(),
-                },
-            ),
-            start: SharedLock::new("store log start", Mutex::new(start_file)),
             cache,
             held: held.unwrap_or_default(),
             idle: Arc::new(Event::new()),
             segment_written: Arc::new(std::sync::OnceLock::new()),
             keys,
             stop_retries: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            ephemeral: ephemeral.map(std::sync::Mutex::new),
-            ephemeral_punched: std::sync::Mutex::new(BTreeSet::new()),
+            ephemeral,
             punch_pins,
             local_punch_enabled,
             local_punch: std::sync::Mutex::new(local_punch),
             incarnation: node_local::Incarnation::now(),
-            peer_wal_capture: std::sync::atomic::AtomicBool::new(false),
             taking_over: std::sync::atomic::AtomicBool::new(false),
+            capturing: AsyncMutex::new("cell capture", None),
             peer_wal_outbox: std::sync::Mutex::default(),
-            ordered: event_listener::Event::new(),
         }
     }
 }
@@ -1189,27 +1001,16 @@ fn own_footer(
     Ok(bucket_cell::layout::own_extent_footer_as(extent, bucket_layout_format(host, ratchet)?))
 }
 
-/// Removes local files that are already landed in the bucket without adopting them into the host's
-/// part cache (e.g. during crash recovery).
-fn remove_leaving<D: Dir>(dir: &D, paths: Vec<String>) {
-    for path in paths {
-        if let Err(err) = dir.remove(&path)
-            && !not_found(&err)
-        {
-            log::warn!("extent store: failed to remove {path}: {err}");
-        }
-    }
-}
-
 /// cladefs: the files at the paths of `leaving` leave a cell directory `dir`, the objects in the
 /// bucket at their keys, if given: into the host's cache, `cache`, if it takes them, the file
 /// renamed; or removed (TASK-165.8). What fails to leave is logged, and removed, the bucket
-/// holding it.
+/// holding it. Returns the paths of those that the host refused to remove.
 async fn leave_async<D: Dir>(
     dir: &D,
     cache: Option<&Cache>,
     leaving: Vec<(String, Option<String>)>,
-) {
+) -> Vec<String> {
+    let mut left = Vec::new();
     // Only attempt same-FS `rename(2)` adoption when a cache shard shares this directory's
     // filesystem (`has_disk`). When `part-cache` lives on separate NVMe storage (`cross_device`,
     // board 17308), uploaded segments are seeded from upload buffers and the EBS copy is unlinked.
@@ -1246,8 +1047,10 @@ async fn leave_async<D: Dir>(
             && !not_found(&err)
         {
             log::warn!("extent store: failed to remove {path}: {err}");
+            left.push(path);
         }
     }
+    left
 }
 
 impl<D: Dir> LocalCell<D> {
@@ -1345,7 +1148,7 @@ impl<D: Dir> LocalCell<D> {
         Ok(DirHold { _taken: taken.clone() })
     }
 
-    /// cladefs: commits, durably, a commit whose segment's footer names the version `cut` cut at
+    /// cladefs: commits a commit whose segment's footer names the version `cut` cut at
     /// its end, a name for the cell's state as of the guest's last commit, which the
     /// acknowledgement naming the segment names in the cell's head (doc-18, TASK-476). Its segment
     /// closes at the commit, which commits nothing of the guest's: what it has open stays open,
@@ -1389,7 +1192,6 @@ impl<D: Dir> LocalCell<D> {
         };
         self.cuts.lock().unwrap().insert(epoch, cut);
         failpoint!("version::committed");
-        self.flush().await?;
         Ok(epoch)
     }
 
@@ -1504,71 +1306,34 @@ impl<D: Dir> LocalCell<D> {
     /// before it, its uploader's last uploads (TASK-644): an opening of the cell in this process
     /// meanwhile waits for it, rather than fail as at a second opening (TASK-648), as does what
     /// waits for its close ([`crate::closed_on`]).
-    ///
-    /// Its framings try again still: one that failed for good would fail the cell, and with it the
-    /// last flush, which its last commits need. Closing, it stops them once those are local.
     pub fn closing(&self) {
         if let Some((claim, _)) = self.opened.with(Mutex::lock).as_ref() {
             claim.0.closing();
         }
     }
 
-    /// Closes the cell, once the commits only ordered are durable, those a flush in flight is
-    /// making durable among them: another opening may follow, and this one reads what it holds, as
-    /// caches of its extents may still, and changes nothing.
+    /// Closes the cell: another opening may follow, and this one reads what it holds, as caches of
+    /// its extents may still, and changes nothing. What its bucket lacks of it stays in its
+    /// directory, its host keeping the index that the next opening here finds it by ([`Index`]).
     ///
-    /// cladefs: closed whatever happens, without the commits it can't make durable, tried once,
-    /// which its error tells its caller of: for one who answered nobody for them, and says that
-    /// what it did failed. What did answer closes it by [`LocalCell::try_close`].
+    /// Closed whatever happens. Fails if it can't be indexed, as a cell that failed can't, and its
+    /// bucket lacks commits of it: they are lost, which its host remembers
+    /// ([`crate::Host::lost_commits`], board 19668), as no one is to take what is left for the cell
+    /// unawares.
     pub async fn close(&self) -> Result<(), Error> {
-        self.close_or(LastFlush::Tell).await.map_err(LastFlushError::into_cause)
+        self.close_having(0).await
     }
 
-    /// cladefs: closes the cell as [`LocalCell::close`] does, its host remembering that the commits
-    /// it closed without are lost ([`crate::Host::lost_commits`], board 19668).
-    pub async fn close_without(&self) -> Result<(), Error> {
-        self.close_or(LastFlush::Lose).await.map_err(LastFlushError::into_cause)
+    /// [`LocalCell::close`], of a cell whose commits up to `elsewhere` its bucket has, or its backup
+    /// peer: those are not lost.
+    pub async fn close_having(&self, elsewhere: u64) -> Result<(), Error> {
+        self.close_as(Some(elsewhere)).await
     }
 
-    /// cladefs: closes the cell as [`LocalCell::close_without`] does, unless its disk refuses its
-    /// last commits as it may for a moment, full or failing: then it stays closing, its commits and
-    /// its directory held, to be closed again ([`LastFlushError::NotYet`]).
-    pub async fn try_close(&self) -> Result<(), LastFlushError> {
-        self.close_or(LastFlush::KeepForRetry).await
-    }
-
-    /// Whether `error`, of the last flush as the cell closes, leaves it closing, to be closed again.
-    fn closes_later(&self, last: LastFlush, error: &Error) -> bool {
-        last == LastFlush::KeepForRetry && is_transient_io(error) && !self.lock().standing.failed()
-    }
-
-    /// cladefs: the commits the cell closes without, if any, its host remembering them unless
-    /// `last` tells its caller alone: as its standing closes, no commit to follow, whatever kept
-    /// them from being made local, a flush that failed or panicked, or a cell that failed before.
-    /// Its host remembers none of a cell whose directory is gone, removed under it, or in memory.
-    async fn lose_commits(&self, last: LastFlush) -> Option<crate::LostCommits> {
-        if self.is_taking_over() {
-            // The backup peer has them all, and nobody had them from here.
-            return None;
-        }
-        let (committed, local) = {
-            let durability = self.durability.with(Mutex::lock);
-            (durability.ordered(), durability.local())
-        };
-        let dir = self.dir.footprint().and_then(|footprint| footprint.path());
-        if committed == local {
-            return None;
-        }
-        let lost = crate::LostCommits { cell: self.cell, committed, local };
-        if last != LastFlush::Tell
-            && let (Some(host), Some(dir)) = (self.dir.host(), dir)
-            // One deleted, or moved away, lacks nothing that anyone asks for.
-            && host.cell_at(dir).is_some()
-        {
-            host.lost.set(dir, lost);
-        }
-        log::error!("extent store: {lost}");
-        Some(lost)
+    /// Closes the cell, which nobody needs any more, whatever its bucket lacks of it.
+    pub async fn discard(&self) {
+        // It fails of what it was to leave alone.
+        let _ = self.close_as(None).await;
     }
 
     /// cladefs: what the cell's last opening closed without, which nobody goes on without yet
@@ -1583,19 +1348,22 @@ impl<D: Dir> LocalCell<D> {
         self.dir.host()?.lost.remove(self.dir.footprint()?.path()?)
     }
 
-    /// Closes the cell, doing with its last commits as `last` says.
-    async fn close_or(&self, last: LastFlush) -> Result<(), LastFlushError> {
-        // Once closed and unclaimed, a repeat close (such as Drop on a reader handle kept alive
-        // across reopen) must not replay stale flushes against the directory (review 245).
+    /// Closes the cell, leaving what its bucket lacks for its next opening, or saying that it is lost,
+    /// if `leaving`: the last commit that is elsewhere too.
+    async fn close_as(&self, leaving: Option<u64>) -> Result<(), Error> {
         if self.lock().standing.is_closed() {
             return Ok(());
         }
         self.closing();
         fail::fail_point!("cell::closing");
-        // Fence new commit, write, and segment-rotation admission under `committing` BEFORE
-        // flushing and draining framers so no concurrent `commit_ordered` or rotation can slip in
-        // after the drain and before `standing.close()` (review 255 #1384). A commit in progress,
-        // waiting for writes, goes on whole first (`close_waits_for_commits`).
+        let leaving = leaving.filter(|_| !self.is_taking_over());
+        if leaving.is_some() && self.is_ephemeral() {
+            // Who had it may have gone between a change and its commit. Failing, it can't be indexed,
+            // which says so below.
+            let _ = self.take_back_uncommitted().await;
+        }
+        // No commit, write or closing of a segment begins from here on. A commit in progress,
+        // waiting for writes, goes on whole first (`close_waits_for_commits`, review 255 #1384).
         {
             let _committing = match rules().close_waits_for_commits {
                 true => Some(self.committing.lock().await),
@@ -1607,136 +1375,75 @@ impl<D: Dir> LocalCell<D> {
             }
             state.standing.begin_closing();
         }
-        // Kick any deferred caller-thread framing right away, beside the flush. What it defers again
-        // is kicked once more below, retries stopped (review 250 #1342).
-        let _ = self.kick_deferred_framing();
-        // After a flush in flight: its commits are durable, and the files they made unreferenced
-        // gone, before the cell may be opened again.
-        let mut flushing = match rules().close_waits_for_flushes {
-            true => Some(self.flushing.lock().await),
-            false => None,
+        let left = match leaving {
+            Some(elsewhere) => self.leave(elsewhere).await,
+            None => Ok(()),
         };
-        let mut flushed = match &mut flushing {
-            Some(_) if !self.flush_pending() => Ok(()),
-            Some(flushing) => self.flush_locked(flushing, &mut Flush::default()).await,
-            // With the rule off, as if the commits a flush in flight took were durable.
-            None if !self.durability.with(Mutex::lock).queued() => Ok(()),
-            None => self.flush().await,
-        };
-        // cladefs: put back by the flush that failed, its commits are whole, and its directory its
-        // own: closed again, it goes on from there.
-        flushed = match flushed {
-            Err(error) if self.closes_later(last, &error) => {
-                return Err(LastFlushError::NotYet(error));
-            }
-            flushed => flushed,
-        };
-        // Its commits local, or given up: a framing its disk refuses now ends, failing the cell, so
-        // that the close-time checkpoint and `close_waits_for_framings` never wait behind it. The
-        // next opening frames the segment anew.
+        // A framing its disk refuses still ends now.
         self.stop_framing_retries();
-        // If final durability failed, poison this closing opening and discard its requeued batch
-        // while STILL holding `flushing`: no concurrent `flush()` can sneak past the closed check
-        // to write after ownership transfers, and any caller awaiting durability of an ordered
-        // epoch sees the failure instead of false `Ok(())` (review 250 #1335/#1336).
-        if let Err(error) = &flushed {
-            self.lock().fail(error);
-            if let Some(Due { commits, .. }) = self.durability.with(Mutex::lock).take() {
-                drop(Flushing::of(self.dir.footprint(), &commits));
-            }
+        // What it defers fails the segment's framing alone, which nothing waits for.
+        let _ = self.kick_deferred_framing();
+        // cladefs: once no segment is being framed, whatever closed it, and no part is looked at
+        // ahead, which would go on in the directory of the cell opened next (TASK-41.1, TASK-79.99,
+        // TASK-426): each framing ends itself, and the segments say which are running
+        // (TASK-153.8).
+        let mut quiet: fn(&State<D::File>) -> bool = |_| true;
+        if rules().close_waits_for_framings {
+            quiet = |state| state.segments.framings().is_empty() && !state.framing.running;
         }
-        drop(flushing);
-        // cladefs: an ephemeral cell's closed segments covered, all of them, its local checkpoint
-        // what its next opening starts from (TASK-698.2).
-        if flushed.is_ok() && self.ephemeral.is_some() && !self.lock().standing.is_closed() {
-            flushed = self.checkpoint(true).await.map(drop);
+        {
+            let mut state = self.lock_when(quiet).await;
+            state.standing.close();
+            // cladefs: release any active host grant pledge before dropping the directory claim so a
+            // closed cell held by a stale Arc never leaks tenant or disk quota (board 15063).
+            state.granted = None;
         }
-        if !self.lock().standing.is_closed() {
-            // Kick again in case a flush/checkpoint closed another segment on the caller-thread path.
-            let _ = self.kick_deferred_framing();
-            // cladefs: once no segment is being framed, whatever closed it, a commit no flush took
-            // or one that failed among them, which another opening of the cell would frame
-            // again meanwhile from its raw file (TASK-41.1, TASK-79.99): each framing ends itself,
-            // and the segments say which are running (TASK-153.8). The opening keeps their framed
-            // files, if whole, or frames their raw files anew.
-            if rules().close_waits_for_framings {
-                // Also wait for `!state.framing.syncing` so off-lock excess-raw writebacks finish
-                // before `close()` releases the directory claim (review 949 #5462).
-                drop(
-                    self.lock_when(|state| {
-                        state.segments.framings().is_empty() && !state.framing.syncing
-                    })
-                    .await,
-                );
+        // cladefs: clear open reserve while still holding the directory claim so a closed LocalCell
+        // kept alive by a reader never wipes a reopened cell's reserve on drop (board 5442).
+        let mut opened = self.opened.with(Mutex::lock);
+        if opened.is_some() {
+            if let Some(footprint) = self.dir.footprint() {
+                footprint.set_open(0);
             }
-            // Hold `flushing` across `standing.close()` and directory unclaim so no concurrent
-            // flush can still be performing I/O against the directory after ownership transfers to
-            // a subsequent opening (review 250 #1335).
-            let mut final_flushing = match rules().close_waits_for_flushes {
-                true => Some(self.flushing.lock().await),
-                false => None,
-            };
-            if flushed.is_ok()
-                && let Some(flushing) = &mut final_flushing
-                && self.flush_pending()
-                && let Err(error) = self.flush_locked(flushing, &mut Flush::default()).await
-            {
-                if self.closes_later(last, &error) {
-                    return Err(LastFlushError::NotYet(error));
-                }
-                self.lock().fail(&error);
-                if let Some(Due { commits, .. }) = self.durability.with(Mutex::lock).take() {
-                    drop(Flushing::of(self.dir.footprint(), &commits));
-                }
-                flushed = Err(error);
-            }
-            // cladefs: before its directory may be opened again.
-            if let Some(lost) = self.lose_commits(last)
-                && flushed.is_ok()
-            {
-                // A flush that panicked took them, and none is left to fail.
-                flushed = Err(lost.into());
-            }
-            {
-                let mut state = self.lock();
-                state.standing.close();
-                // cladefs: release any active host grant pledge before dropping the directory
-                // claim so a closed cell held by a stale Arc never leaks tenant or disk quota
-                // (board 15063).
-                state.granted = None;
-            }
-            // cladefs: and for a look ahead reading its part, holding no lock (TASK-400), which
-            // read on after close returned, maybe once the raw files below were gone, while a cell
-            // opened on the directory meanwhile counted its I/O as that cell's own (TASK-426).
-            // Closed, the cell begins none of those queued ([`Framer::to_see`]). Their raw files,
-            // of commits durable, go as a flush's would.
-            let raw = {
-                let mut state = self.lock_when(|state| !state.framing.looking).await;
-                match state.standing.failed() {
-                    false => state.segments.raw(self.durability.with(Mutex::lock).local()),
-                    true => Vec::new(),
-                }
-            };
-            host_fs::blocking_async(|| {
-                self.remove_raw(raw);
-                if self.is_taking_over() {
-                    self.remove_all();
-                }
-            })
-            .await;
-            // cladefs: clear open reserve while still holding the directory claim so a closed
-            // LocalCell kept alive by a reader never wipes a reopened store's reserve on drop
-            // (board 5442).
-            let mut opened = self.opened.with(Mutex::lock);
-            if opened.is_some() {
-                if let Some(footprint) = self.dir.footprint() {
-                    footprint.set_open(0);
-                }
-                drop(opened.take());
-            }
-            drop(final_flushing);
+            drop(opened.take());
         }
-        flushed.map_err(LastFlushError::Failed)
+        left
+    }
+
+    /// Leaves what its bucket lacks of the cell, which is closing, to its next opening here; or has
+    /// its host remember that the commits past `elsewhere` are lost, if it can't.
+    async fn leave(&self, elsewhere: u64) -> Result<(), Error> {
+        let (committed, acknowledged, lacks) = {
+            let state = self.lock();
+            let acknowledged = state.wal.start().map_or(0, epoch_of);
+            let lacks = !state.wal.is_empty() || state.segments.has_commits(state.epoch);
+            (state.epoch, acknowledged, lacks && !state.version)
+        };
+        if !lacks && !self.is_ephemeral() {
+            return Ok(());
+        }
+        let on_host = self.dir.host().zip(self.dir.footprint().and_then(|of| of.path()));
+        // One deleted, or moved away, lacks nothing that anyone asks for.
+        let on_host = on_host.filter(|(host, path)| host.cell_at(path).is_some());
+        let why = match self.indexed().await {
+            Ok(index) => {
+                if let Some((host, path)) = on_host {
+                    host.indexes.set(path, Arc::new(index));
+                }
+                return Ok(());
+            }
+            Err(why) => why,
+        };
+        let kept = acknowledged.max(elsewhere);
+        if committed <= kept {
+            return Ok(());
+        }
+        let lost = crate::LostCommits { cell: self.cell, committed, kept };
+        log::error!("extent store: {lost}: {why:#}");
+        if let Some((host, path)) = on_host {
+            host.lost.set(path, lost);
+        }
+        Err(why.context(lost))
     }
 
     /// Where the `len` bytes at `offset` in `extent` are: in files, or zeros, where nothing was
@@ -2016,8 +1723,8 @@ impl<D: Dir> LocalCell<D> {
         //   Unlinking before dropping `raw` also marks the cached file unlinked so dirty pages are
         //   discarded instead of written back on close.
         // - If another handle still pins the inode (`strong_count > 1`), keep the opening-specific
-        //   path linked in `unreferenced.doomed` so `Footprint` keeps charging its allocated
-        //   blocks until handles drain and `flush()` removes it without colliding with any later
+        //   path in `unreferenced` so `Footprint` keeps charging its allocated
+        //   blocks until the cell is tidied, which removes it without colliding with any later
         //   reopening of `extent` (board 15270, review 273 #1514).
         let mut defer_unlink: Option<String> = None;
         if let Some((Packing::Own(raw), opening)) = state.uncommitted.opening_ref(extent) {
@@ -2039,7 +1746,7 @@ impl<D: Dir> LocalCell<D> {
             self.idle.notify(usize::MAX);
         }
         if let Some(path) = defer_unlink {
-            state.unreferenced.doomed.push(path);
+            state.unreferenced.push(path);
         }
         let Some(entry) = state.extents.remove(&extent) else {
             for piece in &own_overlays {
@@ -2094,31 +1801,7 @@ impl<D: Dir> LocalCell<D> {
             }
         }
         Self::regrant(state);
-        self.update_ephemeral_checkpoint_reserve(state);
         Ok(())
-    }
-
-    /// Updates an ephemeral cell's footprint reserve for its next `local-checkpoint` rewrite: the
-    /// current on-disk checkpoint size (rewritten whole through `.new` alongside the old file) plus
-    /// an upper bound on entries, frees, and keys from uncovered segments and pending commits
-    /// (board 14993).
-    pub(super) fn update_ephemeral_checkpoint_reserve(&self, state: &State<D::File>) {
-        if self.ephemeral.is_none() {
-            return;
-        }
-        if let Some(footprint) = self.dir.footprint() {
-            let growth = state
-                .wal
-                .checkpoint_growth()
-                .saturating_add(state.segments.pending_checkpoint_growth())
-                .saturating_add(
-                    (state.uncommitted.freed_count() as u64)
-                        .saturating_mul(crate::wal::CHECKPOINT_FREE_BOUND),
-                );
-            let total =
-                bucket_cell::host_disk::counted(state.checkpoint_bytes.saturating_add(growth));
-            footprint.set_checkpoint(total);
-        }
     }
 
     /// cladefs: reads `buf.len()` bytes at `offset` in `extent`, held, or freed and kept: for
@@ -2132,18 +1815,6 @@ impl<D: Dir> LocalCell<D> {
     /// review 288 finding 1655).
     pub fn is_failed(&self) -> bool {
         self.lock().standing.failed()
-    }
-
-    /// Enables Peer WAL capture on this cell: `flush` produces `Runs::Held` records without
-    /// blocking on local `fdatasync` and queues [`crate::peer_wal::ReplicaRecord`]s for shipment
-    /// to the active backup peer.
-    pub(crate) fn enable_peer_wal_capture(&self) {
-        self.peer_wal_capture.store(true, std::sync::atomic::Ordering::Release);
-    }
-
-    /// The records captured ([`crate::peer_wal::ReplicaRecord`]) and not sent to a backup peer.
-    pub(crate) fn peer_wal_outbox(&self) -> std::sync::MutexGuard<'_, crate::peer_wal::Outbox> {
-        self.peer_wal_outbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Reads `buf.len()` bytes at `offset` in `extent`, as `locate` finds them.
@@ -2184,7 +1855,7 @@ impl<D: Dir> LocalCell<D> {
         Ok(Some(CapacityGrowth { state: Arc::clone(&self.state), id }))
     }
 
-    /// Sets the most bytes the cell's extents may hold, durably: cladefs: a commit of its own,
+    /// Sets the most bytes the cell's extents may hold: cladefs: a commit of its own,
     /// which seals nothing, and takes none of what changed since the last commit, the next's, so
     /// that the extents a guest has open stay open (TASK-165.9); ordered with the others, as its
     /// segment's footer says (TASK-165.3). It may grow it, or shrink it no lower than what the
@@ -2226,8 +1897,7 @@ impl<D: Dir> LocalCell<D> {
             });
             committed.context("committing the capacity")?;
         }
-        drop(committing);
-        self.flush().await
+        Ok(())
     }
 
     /// cladefs: the bytes of its write-ahead log not yet acknowledged in the bucket, those the open
@@ -2375,43 +2045,12 @@ impl<D: Dir> LocalCell<D> {
 /// [`LocalCell::seal_own`]).
 pub(crate) const OWN_CHUNK: u64 = 16 * extent_frame::PART;
 
-/// Removes the files of extents stored on their own of `cell`'s in `dir` that neither `extents`
-/// holds nor a footer of its write-ahead log names, `named`: what commits that weren't durable
-/// wrote, or that were to go once the commits that let them go were; and the raw files of extents
-/// open, which no commit made durable refers to, and which are framed once sealed. Its write-ahead
-/// log's recovery removed what of segments it holds not ([`crate::wal::recover`]).
-fn remove_unheld<D: Dir>(
-    dir: &D,
-    cell: u64,
-    extents: &Extents,
-    named: &BTreeSet<ExtentId>,
-) -> Result<(), Error> {
-    let held = files_of(extents.own());
-    for number in list_numbers(dir, &cell_dir(EXTENTS, cell))? {
-        let extent = ExtentId::new(cell, number);
-        if held.contains(&FileKey::Own(extent)) || named.contains(&extent) {
-            continue;
-        }
-        let path = numbered_path(EXTENTS, cell, number);
-        dir.remove(&path).with_context(|| format!("removing {path}"))?;
-    }
-    // Open-extent raw files carry an opening suffix (`<seq>-<opening>`) and never survive crash
-    // recovery, so remove every entry in `open-extents/<cell>/` regardless of naming scheme.
-    let open_dir = cell_dir(OPEN_EXTENTS, cell);
-    for name in dir.list(&open_dir)? {
-        let path = format!("{open_dir}/{name}");
-        dir.remove(&path).with_context(|| format!("removing {path}"))?;
-    }
-    dir.barrier()?;
-    Ok(())
-}
-
-// cladefs: commits only ordered are made durable before the cell goes, which would otherwise
-// lose them though nothing crashed.
+// cladefs: what its bucket lacks stays for its next opening, which would otherwise lose it though
+// nothing crashed.
 impl<D: Dir> Drop for LocalCell<D> {
     fn drop(&mut self) {
         // cladefs: its host dying, killed, as a simulated host is, nothing closes or waits: a
-        // killed process drops its cells without flushing or running `close()` (doc-24,
+        // killed process drops its cells without running `close()` (doc-24,
         // board 16323). Matches `Uploader::drop` and `OpenCell::drop`.
         if self.incarnation.is_gone() {
             return;
@@ -2429,7 +2068,7 @@ impl<D: Dir> Drop for LocalCell<D> {
             }
         };
         if let Err(err) = closed {
-            log::error!("extent store: making the last commits durable: {err:#}");
+            log::error!("extent store: closing {}: {err:#}", self.cell);
         }
         // cladefs: what it had open, uncommitted, no commit will seal (doc-22); clear only if
         // this cell still holds its directory claim so a closed cell dropped after reopen never

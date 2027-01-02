@@ -4,27 +4,18 @@
 
 //! The commits a lost writer's backup peer holds, made again in the cell opened from the bucket
 //! ([`crate::peer_wal::Takeover`]): ordinary commits, each of what its writer's was, of its number
-//! and its tag, whose flushes wait for no disk, as the peer has them until the bucket does.
+//! and its tag.
 //!
 //! The cell is nobody's until it has them all ([`Replay::finish`]). Closed before, or dropped, it
-//! leaves nothing in its directory: a log of some of them, found by a later opening here, would
-//! bring back what the cell moved on without.
+//! leaves nothing for a later opening here ([`Index`]), which would bring back what the cell moved
+//! on without.
 
 use super::*;
-use crate::layout::KINDS;
 use std::sync::atomic::Ordering;
-
-/// How many bytes of commits are made before a flush records them.
-const FLUSHED_AT_ONCE: u64 = 1 << 20;
-
-/// What a commit's record takes, whatever it seals: so that commits of little are flushed too.
-const RECORD: u64 = 4 << 10;
 
 /// The cell, taking the commits that the writer of an epoch before made after its last.
 pub(crate) struct Replay<'a, D: Dir> {
     cell: &'a LocalCell<D>,
-    /// The bytes of the commits made since the last flush.
-    unflushed: u64,
 }
 
 impl<D: Dir> LocalCell<D> {
@@ -33,24 +24,12 @@ impl<D: Dir> LocalCell<D> {
     pub(crate) fn replay(&self, writer: u64) -> Replay<'_, D> {
         self.taking_over.store(true, Ordering::Release);
         self.lock().segments.commits_of(Some(writer));
-        Replay { cell: self, unflushed: 0 }
+        Replay { cell: self }
     }
 
     /// Whether the cell is taking a lost writer's commits still ([`LocalCell::replay`]).
     pub(super) fn is_taking_over(&self) -> bool {
         self.taking_over.load(Ordering::Acquire)
-    }
-
-    /// Removes the files of all that the cell holds here, its takeover cut short: it was opened
-    /// with no log, so that they are all of commits made again.
-    pub(super) fn remove_all(&self) {
-        for kind in KINDS {
-            let dir = cell_dir(kind, self.cell.id);
-            match self.dir.list(&dir) {
-                Ok(names) => self.remove(names.into_iter().map(|name| format!("{dir}/{name}"))),
-                Err(err) => log::warn!("extent store: failed to list {dir}: {err}"),
-            }
-        }
     }
 }
 
@@ -75,7 +54,6 @@ impl<D: Dir> Replay<'_, D> {
         let _room = self.cell.stage_capacity_growth(u64::MAX)?;
         let piece = extent_frame::PART as usize;
         self.cell.try_write_with(extent, 0, len, piece, fill).await?;
-        self.unflushed = self.unflushed.saturating_add(len);
         Ok(())
     }
 
@@ -104,11 +82,6 @@ impl<D: Dir> Replay<'_, D> {
         }
         let (made, number) = (cell.last_commit()?, epoch_of(commit));
         ensure!(made == number, "commit {number} of cell {} made again as {made}", cell.cell);
-        self.unflushed = self.unflushed.saturating_add(RECORD);
-        if self.unflushed >= FLUSHED_AT_ONCE {
-            cell.flush().await?;
-            self.unflushed = 0;
-        }
         Ok(())
     }
 
@@ -129,11 +102,10 @@ impl<D: Dir> Replay<'_, D> {
             .await?;
             // Of nothing, and the new writer's own: it closes the segments that the parts filled,
             // without which the cell would not be at rest.
-            cell.commit_ordered(None).await?;
+            cell.commit(None).await?;
         }
         // For the uploader at once: no peer is attached until the bucket has them all.
         cell.start_close_for_upload(false).await?;
-        cell.flush().await?;
         cell.taking_over.store(false, Ordering::Release);
         Ok(())
     }

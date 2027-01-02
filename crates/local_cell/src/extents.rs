@@ -318,6 +318,11 @@ impl Extents {
         self.hidden_runs = self.hidden_runs + 1 - before - after;
     }
 
+    /// Those of the bucket's layer that it holds no more, in no order.
+    pub fn freed(&self) -> impl Iterator<Item = ExtentId> + '_ {
+        self.hidden.iter().copied().filter(|extent| !self.own.contains_key(extent))
+    }
+
     /// How many it holds.
     #[cfg(any(test, feature = "audit"))]
     pub fn len(&self) -> usize {

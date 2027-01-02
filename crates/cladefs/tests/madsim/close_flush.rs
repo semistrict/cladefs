@@ -499,6 +499,8 @@ async fn a_cell_that_lost_commits_is_not_moved() {
     assert_eq!(refused.code(), tonic::Code::DataLoss, "{refused:?}");
     assert!(scene.has_directory(1).await && !scene.has_directory(2).await);
 
+    // Dropped, it goes once its bucket has what is left of it.
+    scene.bucket.hold_writes(None);
     scene.drop_cell().await.unwrap();
     assert!(!scene.has_directory(1).await);
 }

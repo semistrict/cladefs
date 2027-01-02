@@ -37,16 +37,18 @@ use std::sync::Arc;
 #[cfg(not(madsim))]
 use std::time::Instant;
 
-/// How many threads the pool has at most: as many as every flush's syncs share
-/// ([`crate::durability::HELPERS`]), which wait on the disk, and one for each of the host's CPUs,
-/// for the framings' packing, which wants them. A cell's job queued past them waits for one to be
-/// done. Not measured yet against a bound of another size (board 2944's benches).
+/// How many threads the pool has of those that wait on the disk, as its framers do.
+const WAITING: usize = 15;
+
+/// How many threads the pool has at most: [`WAITING`], and one for each of the host's CPUs, for the
+/// framings' packing, which wants them. A cell's job queued past them waits for one to be done. Not
+/// measured yet against a bound of another size (board 2944's benches).
 pub fn threads() -> usize {
     // The process's CPUs, the hardware's: the same for every simulated host.
     static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *THREADS.get_or_init(|| {
         let cpus = std::thread::available_parallelism().map_or(1, |cpus| cpus.get());
-        crate::durability::HELPERS + cpus
+        WAITING + cpus
     })
 }
 

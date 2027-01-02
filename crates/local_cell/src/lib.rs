@@ -165,27 +165,22 @@ compile_error!(
 mod by_dir;
 mod cached;
 mod dir;
-mod durability;
 mod extents;
-pub use durability::{LAG_BUCKETS, Lags, durability_lags_on};
 pub use extents::{OWN_ENTRY_BYTES, Own, Sparse, own_held};
 mod framed;
 mod frames;
 mod framing;
-#[cfg(test)]
-mod golden;
 mod held;
 pub use held::{HeldCounts, HeldParts};
 mod cell;
 mod cell_dirs;
 pub use cell_dirs::{
     CellDir, Described, MakingDir, NoCell, PlacedLater, Stage, claim_host_read_only_on, clear_dir_on,
-    create_host_on, delete_host_on, host_local_checkpoint_on, place_open_cell, recover_host_on,
+    create_host_on, delete_host_on, place_open_cell, recover_host_on,
 };
 mod host;
 mod kept;
 mod layout;
-pub use layout::LocalPunchTail;
 mod lost;
 pub use lost::LostCommits;
 mod mem;
@@ -196,6 +191,7 @@ mod on_disk;
 pub mod pages;
 pub mod peer_wal;
 pub mod pool;
+mod queue;
 mod raw;
 mod relocations;
 mod seals;
@@ -207,12 +203,11 @@ pub use sync::wait_here;
 mod takings;
 pub use takings::MakingNew;
 mod timings;
-pub use timings::{DURABLE_PHASES, FLUSH_PHASES, FRAMING_PHASES, Phases, Timed, Timings, timings};
+pub use timings::{FRAMING_PHASES, Phases, Timed, Timings, timings};
 pub mod untrusted;
 mod unuploaded;
 pub mod upload;
 mod uploads;
-mod wal;
 mod written;
 pub use written::{Written, relocations_committed, written};
 
@@ -222,15 +217,15 @@ pub use cached::{CachedDir, CachedFile};
 pub use cell::UNKEPT_DEK;
 pub use cell::{
     BucketData, CapacityGrowth, ClaimedReadOnly, DirHold, EphemeralOpening, Info,
-    InspectedMetadata, LastFlushError, LastSequence, LocalCell, LocalCheckpoint, LocatedParts,
-    NoSpace, NotQuiescent, Opening, Options, Parent, PartlyRelocated, Recovering, Relocated,
+    InspectedMetadata, LastSequence, LocalCell, LocatedParts,
+    NoSpace, NotQuiescent, Opening, Options, PartlyRelocated, Recovering, Relocated,
     Relocating, SpentExtent, TooLong, TooSmall, Unaligned, Unmade, Usage, Write, WriteBehind,
     WriteCommitPhase, WriteCommitResult,
-    index::{CellIndex, handed_over},
+    index::{CellIndex, EphemeralIndex, Index, Punched, Run},
 };
 pub use dir::{
-    Dir, DirFile, DiskDir, DiskFile, File, HostDir, HostFile, MAX_LOCAL_CHECKPOINT_BYTES,
-    MAX_LOG_BYTES, MAX_RAW_SEGMENT_BYTES, MAX_START_BYTES, closed_on, unclaimed_on,
+    Dir, DirFile, DiskDir, DiskFile, File, HostDir, HostFile, MAX_LOG_BYTES,
+    MAX_RAW_SEGMENT_BYTES, closed_on, unclaimed_on,
 };
 /// cladefs: where a cell is: its tenant's cell, and its ID there (TASK-364).
 pub use extent_frame::segment::CellId;
@@ -243,9 +238,9 @@ pub use framing::{
     evict_buffers_to as evict_framing_buffers_to,
 };
 pub use host::{Host, SEGMENT_FRAMING_DURATION_BOUNDS_SECS, UploadHostStats};
-pub use layout::{Description, FORMAT, LOCAL_CHECKPOINT, Place, disposable_on_handover};
+pub use layout::{Description, Place};
 pub use mem::{Io, MemDir, MemDisk, MemDiskFile, MemFile};
-pub use on_disk::{CLEAR_LOG_MAGIC, ClearFile, OnDisk, on_disk};
+pub use on_disk::{ClearFile, OnDisk, on_disk};
 pub use pool::set_idle_thread_hook;
 pub use raw::{RawFile, SECTOR};
 pub use segments::{

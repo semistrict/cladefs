@@ -36,7 +36,7 @@ struct Committed {
 
 /// The log that the records of a segment's commits go in. A cell has one at a time: its commits go
 /// on from a segment to the next, never back.
-type Log = Option<(SegmentId, SegmentLog)>;
+pub(super) type Log = Option<(SegmentId, SegmentLog)>;
 
 /// What a commit has in one segment, read back.
 struct ReadBack<F> {

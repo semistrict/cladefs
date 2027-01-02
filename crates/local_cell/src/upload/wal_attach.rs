@@ -61,17 +61,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         if self.progress().head_acknowledged >= through || replicator.durable_through() >= through {
             return Ok(());
         }
-        // Flush commits through `through` in Peer WAL mode (writes `Runs::Held` without local
-        // `fdatasync` and queues `ReplicaRecord`s into `peer_wal_outbox`).
-        if self.cell().local_durable() < through {
-            self.cell().flush().await.map_err(|err| Failure::Local(Arc::new(err)))?;
-            if self.cell().local_durable() < through {
-                return Err(Failure::msg(format!(
-                    "local flush did not reach commit {through} (durable is {})",
-                    self.cell().local_durable()
-                )));
-            }
-        }
+        // The records of the commits up to `through` that none was made of.
+        self.cell().capture(through).await.map_err(|err| Failure::Local(Arc::new(err)))?;
         let records = self.cell().peer_wal_outbox().take(through);
         let mut fallback_to_cold = false;
         for record in records {
@@ -90,7 +81,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             return Ok(());
         }
         if self.progress().head_acknowledged < through && replicator.durable_through() < through {
-            // Commits were already drained by a concurrent flush/upload; wait until durable.
+            // Some need no record, as the bucket has them, or are in none: wait for the bucket.
             if !self.ask(Awaited::Uploaded(through))? {
                 self.wait(Awaited::Uploaded(through)).await?;
             }
