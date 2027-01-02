@@ -1617,7 +1617,8 @@ fn a_drain_fails_while_a_cells_commits_cannot_be_uploaded() {
 #[test]
 fn a_deletion_refused_leaves_the_cell_in_memory_and_one_done_uploads_nothing() {
     use crate::control::proto::{CellKind, CreateCellRequest, DeleteCellRequest};
-    let bucket = Bucket::host();
+    host();
+    let (objects, gate) = holding_segments(crate::Daemon::process());
     let dir = tempfile::tempdir().unwrap();
     let (daemon, runtime, mut client) = controlled(dir.path());
     daemon.default_upload_interval.set(Duration::from_secs(3600)).unwrap();
@@ -1632,9 +1633,6 @@ fn a_deletion_refused_leaves_the_cell_in_memory_and_one_done_uploads_nothing() {
     std::thread::spawn(move || crate::server::serve(listener));
     let extent = ExtentId { cell: id.id, sequence: 1 };
     let data = pattern(1, BLOCK);
-    // Its uploader goes on trying to gather the commit, which keeps the cell in memory once its VM
-    // went.
-    fail::cfg("upload::gather", "return").unwrap();
     let cell = CellClient::connect_cell(&socket, id).unwrap();
     write(&cell, extent, 0, &data).unwrap();
     cell.commit_ordered(None).unwrap();
@@ -1654,9 +1652,35 @@ fn a_deletion_refused_leaves_the_cell_in_memory_and_one_done_uploads_nothing() {
 
     fail::remove("delete::elsewhere");
     eventually(HEALED_WITHIN, Poll::Sleep(10), || daemon.table.writer(&key).is_none());
-    runtime.block_on(client.delete_cell(deleting)).unwrap();
+    let deleted = runtime.block_on(async {
+        tokio::time::timeout(ANSWERED_WITHIN, client.delete_cell(deleting)).await
+    });
+    deleted.expect("a deletion waited for an upload").unwrap();
     assert!(!path.exists() && daemon.table.cell(&key).is_none());
-    assert!(bucket.segments().is_empty(), "a cell deleted was uploaded");
+    // What would upload it still could now.
+    gate.hold_writes(None);
+    runtime.block_on(daemon.closing_work.done());
+    let listed = runtime.block_on(bucket_cell::bucket::list(&objects, "")).unwrap();
+    let uploaded = listed.iter().any(|meta| meta.key.contains(bucket_cell::layout::SEGMENTS));
+    assert!(!listed.is_empty() && !uploaded, "a cell deleted was uploaded: {listed:?}");
+}
+
+/// Has `daemon` keep its cells in a bucket in this process's memory that answers no write of a
+/// segment, and everything else: an uploader goes on with what it has, and gets nowhere. Returns
+/// the bucket as it is beneath that, and what holds them, until told otherwise.
+fn holding_segments(
+    daemon: &Arc<crate::Daemon>,
+) -> (bucket_cell::object_bucket::ObjectBucket, Arc<bucket_cell::faults::Gate>) {
+    use bucket_cell::faults::{Odds, Seeded, SeededBackend};
+    use bucket_cell::object_bucket::ObjectBucket;
+    let objects = Arc::new(object_store::memory::InMemory::new());
+    let held = Arc::new(Seeded::new(objects.clone(), fault_injection::seed(), Odds::NONE));
+    let gate = held.gate();
+    gate.hold_writes(Some(|key| key.contains(bucket_cell::layout::SEGMENTS)));
+    // It lets the other requests go, for as long as the process is.
+    drop(daemon.spawn(held.clone().schedule(Duration::from_micros(200))));
+    daemon.use_bucket(Arc::new(ObjectBucket::new(Arc::new(SeededBackend(held)), "cells")));
+    (ObjectBucket::new(objects, "cells"), gate)
 }
 
 /// The process's daemon, its cells and its control API's socket in `dir`; a runtime for a client's

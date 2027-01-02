@@ -5,10 +5,10 @@
 # Killer: bucket::peer_wal::a_writer_waits_for_the_bucket_and_leaves_its_peers_cells_their_headroom
 --- a/crates/bucket_cell/src/host_disk.rs
 +++ b/crates/bucket_cell/src/host_disk.rs
-@@ -588,7 +588,7 @@
+@@ -604,7 +604,7 @@
      /// band under their room, so that only backups that outrun its eviction find less.
      fn has_room_for_backup(&self, bytes: u64) -> bool {
-         let taken = self.cells.charged().saturating_add(self.wal.get()).saturating_add(bytes);
+         let taken = self.taken().saturating_add(bytes);
 -        let (cells, cache) = (taken.saturating_add(self.headroom()), self.cache.get());
 +        let (cells, cache) = (taken.saturating_add(self.headroom().min(0)), self.cache.get());
          let allowance = self.effective_allowance();

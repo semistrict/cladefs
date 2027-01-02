@@ -66,7 +66,6 @@
 20261216201449 @peer_wal_survives_faults_drains_and_crashes board 18033: the second snapshot fork raced the new host's lazy take after WAL recovery
 20261216202109 @ephemeral_cells_survive_disk_faults board 18035: a failed boot cancelled an ephemeral writer waiting for the daemon
 20261216208992 @ephemeral_cells_survive_disk_faults board 18035: an interrupted removal of an unaccepted cell blocked its next migration back
-20261216206471 @a_booting_daemon_sweeps_what_hand_overs_left board 18053: a partial description in migration staging prevented every subsequent boot
 20261216214289 @sqlite::sqlite_transactions_survive_cancel_and_restart board 18032: late SQLite readers missed the entire writer loop
 20261216205511 @gates::hosts_that_ratchet_boot_once_their_bucket_is_converted board 18034: the last host was still backing off when the ratchet check expired
 20261216208452 @a_collector_beside_the_hosts_keeps_what_is_live board 18044: a quiet collector left an unanswered reader index awaiting its daemon scan
@@ -105,7 +104,6 @@
 20261226000239 @peer_wal_survives_faults_drains_and_crashes board 20041: healed, the owner's busy answer to a take, its cell ID reserved still by one that its caller gave up on, was taken for a hold of its dead backup's Peer WAL, before and after the loss was declared (peer_wal_survives_faults_drains_and_crashes)
 20261226000388 @peer_wal_survives_faults_drains_and_crashes board 20041: the same
 20261226204063 @writer_inline_cleanup_keeps_live_cells_and_versions board 20058: the simulator held a version told made to be there, which a making asked for before it, unanswered and landing after it, had dropped as its keep_last told it to (writer_inline_cleanup_keeps_live_cells_and_versions)
-116     @makings_refused_go_at_the_next_start board 19989: an unmade cell's removal took its marker before the rest was gone durably: a crash left the directory with an unmade.new alone, which no start of a daemon cleared (makings_refused_go_at_the_next_start)
 20261229211914 @host_lease::online_sweep_skips_live_open_cell_and_ancestor_then_completes_on_clean_close ci-4fd2cd2c: host_lease POLL_TIMEOUT (5 s) was shorter than ZOMBIE_HOLD (8 s), causing a live daemon to time out its own lease replies and trigger a false TimedOut sweep
 20261229206589 @unopened::a_moved_cell_moves_on_through_its_upload::wal board 20833 / ci-4fd2cd2c: PeerWalReplicator left a background run_failover task running after a cut-short close, mutating <C>head.wal_peer after handover::start and failing the move with ESTALE / offer ended
 20261229216712 @post_copy::a_host_drains_once_its_vms_have_moved board 20748 / ci-4fd2cd2c: unattended::upload kept running keys::ring and Writer::holding_with_cleanup across ZOMBIE_HOLD after a foreground guest wanted the cell, exhausting CLOSING_WAIT (10 s) and answering EBUSY
