@@ -382,21 +382,7 @@ async fn sqlite_version_survives_drop_overwrite_gc_and_reclaims_on_close() {
     })
     .await
     .unwrap();
-    let uploaded = segments_of(&bucket, cell).await;
-    let newest = uploaded.iter().filter_map(|key| match bucket_cell::layout::kind(key) {
-        bucket_cell::layout::Kind::Segment { segment, .. } => Some(segment),
-        _ => None,
-    });
-    let newest = newest.max().unwrap();
-    let bound = Bound::new(Duration::from_secs(60));
-    loop {
-        let head = bucket_cell::head::get(&*bucket, cell).await.unwrap().unwrap();
-        if head.checkpoint.is_some_and(|(segment, _)| segment >= newest) {
-            break;
-        }
-        assert!(!bound.passed(), "no checkpoint past segment {newest}, {bound}: {head:?}");
-        madsim::time::sleep(Duration::from_millis(20)).await;
-    }
+    checkpointed(&bucket, cell).await;
 
     let mut gc = Collector::new();
     gc.collect(&*bucket, 1).await.unwrap();
@@ -433,6 +419,26 @@ async fn sqlite_version_survives_drop_overwrite_gc_and_reclaims_on_close() {
     drop(ended);
     let violations = bucket_cell::buggify::violations();
     assert!(violations.is_empty(), "protocol violations: {violations:?}");
+}
+
+/// Waits until `cell`, all of it in `bucket`, has a checkpoint there past its every segment: its
+/// writer's last, made as its guest went, before it leaves its host's memory.
+async fn checkpointed(bucket: &ObjectBucket, cell: CellId) {
+    let uploaded = segments_of(bucket, cell).await;
+    let newest = uploaded.iter().filter_map(|key| match bucket_cell::layout::kind(key) {
+        bucket_cell::layout::Kind::Segment { segment, .. } => Some(segment),
+        _ => None,
+    });
+    let newest = newest.max().unwrap();
+    let bound = Bound::new(Duration::from_secs(60));
+    loop {
+        let head = bucket_cell::head::get(bucket, cell).await.unwrap().unwrap();
+        if head.checkpoint.is_some_and(|(segment, _)| segment >= newest) {
+            break;
+        }
+        assert!(!bound.passed(), "no checkpoint past segment {newest}, {bound}: {head:?}");
+        madsim::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// The keys of the segments that `cell` has in `bucket`.
@@ -817,8 +823,9 @@ async fn at_version_open_pin_refresh_crash_reap_and_race() {
         })
         .await
         .unwrap();
-    // Drop and retake the cell on host 1 so its clean-shutdown checkpoint lands past vid2
-    // (making vid2's segments eligible for GC once the crashed reader's pin is reaped).
+    // Past vid2, which makes its segments eligible for GC once the crashed reader's pin is reaped. Then
+    // drop and retake the cell on host 1.
+    checkpointed(&bucket, cell).await;
     manager
         .spawn(async move {
             let mut client = connect(1).await;
