@@ -95,7 +95,11 @@ pub fn open_diff_files(
         // (board 15219) and probe both `SEEK_DATA` and `SEEK_HOLE` upfront so unsupported mounts
         // (such as FUSE lacking `FUSE_LSEEK`, vfat, ramfs, or >page-size block filesystems) fail
         // with `ENOTSUP` before we mutate the cell (hotbed review 254 finding 1375).
-        verify_sparse_filesystem(&file, ps)?;
+        let needs_direct_io = verify_sparse_filesystem(&file, ps)?;
+        // Bypass the host OS page cache on disk-backed diff files so applying large VM memory
+        // overlays stays within the daemon's single memory budget (TASK-433), and clear
+        // `O_NONBLOCK` now that `is_file()` is verified.
+        configure_diff_fd(&file, path, needs_direct_io)?;
         match sparse_seek(&file, 0, libc::SEEK_DATA) {
             Ok(data_start) => match sparse_seek(&file, data_start, libc::SEEK_HOLE) {
                 Ok(_) => {}
@@ -173,9 +177,12 @@ pub(super) fn sparse_fs_supported(fs_type: u64, bsize: u64, frsize: u64, ps: u64
 }
 
 /// Verifies that `file`'s filesystem provides reliable per-page `SEEK_DATA`/`SEEK_HOLE` hole
-/// reporting before treating allocated zero bytes as explicit clears (board 15219).
+/// reporting before treating allocated zero bytes as explicit clears (board 15219). Returns
+/// whether the filesystem is disk-backed and therefore requires `O_DIRECT` page-cache bypass
+/// (`false` only for `tmpfs`, which is RAM-backed and rejects `O_DIRECT` with `EINVAL`, and
+/// `cladefs` FUSE, which opens files with `FOPEN_DIRECT_IO`).
 #[cfg(target_os = "linux")]
-pub(super) fn verify_sparse_filesystem(file: &File, ps: u64) -> Result<(), Errno> {
+pub(super) fn verify_sparse_filesystem(file: &File, ps: u64) -> Result<bool, Errno> {
     // SAFETY: Zeroed `statfs` filled by `fstatfs` on an open descriptor owned by `file`.
     let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: `file` owns the open descriptor and `stat` is valid for writes.
@@ -194,13 +201,14 @@ pub(super) fn verify_sparse_filesystem(file: &File, ps: u64) -> Result<(), Errno
         );
         return Err(Errno::ENOTSUP);
     }
-    Ok(())
+    Ok(!matches!(fs_type, TMPFS_MAGIC | CLADEFS_MAGIC))
 }
 
 /// Verifies that `file`'s filesystem on macOS is APFS with allocation unit `<= ps`, where
-/// `F_PUNCHHOLE` and `SEEK_DATA`/`SEEK_HOLE` track sparse diff holes (board 15219).
+/// `F_PUNCHHOLE` and `SEEK_DATA`/`SEEK_HOLE` track sparse diff holes (board 15219). Returns
+/// `true` to enable `F_NOCACHE` page-cache bypass.
 #[cfg(target_os = "macos")]
-pub(super) fn verify_sparse_filesystem(file: &File, ps: u64) -> Result<(), Errno> {
+pub(super) fn verify_sparse_filesystem(file: &File, ps: u64) -> Result<bool, Errno> {
     // SAFETY: Zeroed `statfs` filled by `fstatfs` on an open descriptor owned by `file`.
     let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: `file` owns the open descriptor and `stat` is valid for writes.
@@ -218,6 +226,99 @@ pub(super) fn verify_sparse_filesystem(file: &File, ps: u64) -> Result<(), Errno
              verified per-page SEEK_DATA/SEEK_HOLE support"
         );
         return Err(Errno::ENOTSUP);
+    }
+    Ok(true)
+}
+
+/// Clears `O_NONBLOCK` on an opened diff file and enables `O_DIRECT` (Linux) / `F_NOCACHE`
+/// (macOS) when `direct_io` is required, failing hard if the filesystem refuses page-cache bypass.
+fn configure_diff_fd(file: &File, path: &std::path::Path, direct_io: bool) -> Result<(), Errno> {
+    let fd = file.as_raw_fd();
+    // SAFETY: `fd` is a valid open regular file descriptor owned by `file`.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        let err = std::io::Error::last_os_error();
+        log::warn!("cladefsd: fcntl(F_GETFL) on diff file {}: {err}", path.display());
+        return Err(err.raw_os_error().map_or(Errno::EIO, Errno::from_raw));
+    }
+    #[cfg(target_os = "linux")]
+    let target_flags = if direct_io {
+        (flags & !libc::O_NONBLOCK) | libc::O_DIRECT
+    } else {
+        flags & !libc::O_NONBLOCK
+    };
+    #[cfg(not(target_os = "linux"))]
+    let target_flags = flags & !libc::O_NONBLOCK;
+    if target_flags != flags {
+        // SAFETY: `fd` is a valid open regular file descriptor owned by `file`.
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, target_flags) } < 0 {
+            let err = std::io::Error::last_os_error();
+            log::warn!(
+                "cladefsd: setting direct/blocking flags on diff file {}: {err}",
+                path.display()
+            );
+            return Err(err.raw_os_error().map_or(Errno::EIO, Errno::from_raw));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if direct_io {
+        // Verify the file actually supports `O_DIRECT` with `DIRECT_BLOCK`-compatible alignment
+        // (rejecting ext4 `data=journal`, fs-verity, etc. where `F_SETFL` succeeds but reads
+        // silently fall back to buffered I/O).
+        if let Err(err) = bucket_cell::direct::verify_linux_dio_align(fd, path) {
+            log::warn!(
+                "cladefsd: verifying O_DIRECT alignment on diff file {}: {err}",
+                path.display()
+            );
+            return Err(err.raw_os_error().map_or(Errno::EINVAL, Errno::from_raw));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if direct_io {
+        // SAFETY: `fd` is a valid open regular file descriptor owned by `file`.
+        if unsafe { libc::fcntl(fd, libc::F_NOCACHE, 1) } != 0 {
+            let err = std::io::Error::last_os_error();
+            log::warn!("cladefsd: setting F_NOCACHE on diff file {}: {err}", path.display());
+            return Err(err.raw_os_error().map_or(Errno::EIO, Errno::from_raw));
+        }
+    }
+    Ok(())
+}
+
+/// Reads an exact `DIRECT_BLOCK`-aligned slice at `offset` from `file`, failing with
+/// `UnexpectedEof` on a short or mid-block truncated read rather than issuing an unaligned
+/// follow-up `O_DIRECT` `pread`.
+fn read_exact_aligned_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    // External VM diff files are read outside the simulation.
+    use std::os::unix::fs::FileExt as _;
+    let block = bucket_cell::direct::DIRECT_BLOCK;
+    while !buf.is_empty() {
+        debug_assert!(
+            offset.is_multiple_of(block)
+                && (buf.len() as u64).is_multiple_of(block)
+                && (buf.as_ptr() as usize).is_multiple_of(block as usize),
+            "O_DIRECT diff read requires DIRECT_BLOCK alignment"
+        );
+        match file.read_at(buf, offset) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF reading diff file",
+                ));
+            }
+            Ok(read) if !(read as u64).is_multiple_of(block) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "short unaligned read on diff file",
+                ));
+            }
+            Ok(read) => {
+                buf = &mut buf[read..];
+                offset = offset.saturating_add(read as u64);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
     }
     Ok(())
 }
@@ -265,14 +366,13 @@ pub(super) fn apply_diff_overlay_staged(
     blocks: &BlockDevice,
     overlay: &DiffOverlay,
 ) -> Result<(), Errno> {
-    // External VM diff files are read outside the simulation.
-    use std::os::unix::fs::FileExt as _;
     let ps = page_size();
     let diff_len = overlay.len;
     // Stream in `DIFF_WINDOW` slices so both `spans` and `BlockDevice`'s uncommitted dirty map
     // stay bounded regardless of guest RAM size (hotbed review 254 finding 1376), while staging
     // intermediate windows without committing a root until all windows succeed (board 15220).
-    let mut buf = vec![0u8; PERSIST_CHUNK];
+    // Use a `DIRECT_BLOCK`-aligned buffer so `O_DIRECT` diff reads bypass the OS page cache.
+    let mut buf = bucket_cell::direct::Buffer::new(PERSIST_CHUNK);
     let mut win_start = 0u64;
     while win_start < diff_len {
         let win_end = win_start.saturating_add(DIFF_WINDOW).min(diff_len);
@@ -294,8 +394,9 @@ pub(super) fn apply_diff_overlay_staged(
                 let mut at = start;
                 let end = start + len;
                 while at < end {
-                    let chunk = &mut buf[..(end - at).min(PERSIST_CHUNK as u64) as usize];
-                    file.read_exact_at(chunk, at).map_err(|err| {
+                    let chunk =
+                        &mut buf.bytes_mut()[..(end - at).min(PERSIST_CHUNK as u64) as usize];
+                    read_exact_aligned_at(file, chunk, at).map_err(|err| {
                         log::error!("cladefsd: reading diff file at {at:#x}: {err}");
                         err.raw_os_error().map_or(Errno::EIO, Errno::from_raw)
                     })?;
@@ -399,5 +500,56 @@ pub(super) fn cut_span(spans: &mut BTreeMap<u64, (u64, usize)>, start: u64, end:
         if at + len > end {
             spans.insert(end, (at + len - end, idx));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    #[test]
+    fn diff_fd_sets_direct_io_and_reads_aligned_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sparse.diff");
+        let ps = page_size();
+        let total = ps * 4;
+        let mut seed = std::fs::File::create(&path).unwrap();
+        let pattern: Vec<u8> = (0..total as usize).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+        seed.write_all(&pattern).unwrap();
+        seed.sync_all().unwrap();
+        drop(seed);
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+            .unwrap();
+        // When `TMPDIR` is on a non-allowlisted filesystem (e.g. OverlayFS), `verify_sparse_filesystem`
+        // returns `ENOTSUP`; still verify descriptor flag clearing and aligned reads cleanly.
+        let needs_direct = match verify_sparse_filesystem(&file, ps) {
+            Ok(direct) => direct,
+            Err(Errno::ENOTSUP) => false,
+            Err(err) => panic!("unexpected verify_sparse_filesystem error: {err:?}"),
+        };
+        configure_diff_fd(&file, &path, needs_direct).unwrap();
+
+        // SAFETY: `file` owns a valid open descriptor.
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(flags & libc::O_NONBLOCK, 0, "O_NONBLOCK must be cleared after open");
+        #[cfg(target_os = "linux")]
+        if needs_direct {
+            assert_ne!(flags & libc::O_DIRECT, 0, "disk-backed diff file must enable O_DIRECT");
+        }
+
+        let mut buf = bucket_cell::direct::Buffer::new(total as usize);
+        read_exact_aligned_at(&file, buf.bytes_mut(), 0).unwrap();
+        assert_eq!(buf.bytes(), pattern.as_slice());
+
+        // Reading past EOF fails cleanly with UnexpectedEof instead of issuing an unaligned pread.
+        let err = read_exact_aligned_at(&file, buf.bytes_mut(), total).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 }
