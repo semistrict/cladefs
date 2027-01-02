@@ -25,6 +25,8 @@ enum Out {
     Dead(usize),
     /// Its operator has it take no more writes: what it holds is there to be read.
     ReadOnly(usize),
+    /// It has no room for more than it holds, though it takes writes.
+    Full(usize),
 }
 
 /// A backup host of two disks holds on disk `replica_on` the only copy of what a guest was
@@ -90,14 +92,16 @@ async fn a_backup_drains_with_a_disk_out(replica_on: usize, out: Out) {
         Out::Dead(disk) => {
             host_fs::faults::kill_disk(node.id(), &root.join(format!("disk{disk}")));
         }
-        Out::ReadOnly(disk) => {
-            let read_only = SetDiskGovernanceRequest {
+        Out::ReadOnly(disk) | Out::Full(disk) => {
+            let read_only = matches!(out, Out::ReadOnly(_));
+            let governed = SetDiskGovernanceRequest {
                 id: format!("disk-{disk}"),
-                placement: Some(DiskPlacementMode::DiskPlacementReadOnly.into()),
+                placement: read_only.then_some(DiskPlacementMode::DiskPlacementReadOnly.into()),
+                cap_bytes: (!read_only).then_some(4 << 10),
                 ..Default::default()
             };
             let governing =
-                async move { connect(backup).await.set_disk_governance(read_only).await.map(drop) };
+                async move { connect(backup).await.set_disk_governance(governed).await.map(drop) };
             mgr.spawn(governing).await.unwrap().unwrap();
         }
     }
@@ -148,4 +152,10 @@ async fn a_backup_drains_a_replica_on_its_second_disk() {
 #[madsim::test]
 async fn a_backup_drains_a_replica_on_a_disk_made_read_only() {
     a_backup_drains_with_a_disk_out(1, Out::ReadOnly(1)).await;
+}
+
+/// The disk that holds the replica has room for nothing else.
+#[madsim::test]
+async fn a_backup_drains_a_replica_on_a_full_disk() {
+    a_backup_drains_with_a_disk_out(1, Out::Full(1)).await;
 }

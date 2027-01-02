@@ -167,7 +167,7 @@ It knows its own replica there by the epoch and the incarnation alone, never by 
 - If it does, but `head.epoch` is past `E` under a holder other than `B1`'s own stable self-drain holder, or a hand-over is under way: another host has the cell or is taking it, and recovers the tail.
   `B1` keeps the replica (`sweep_checks_head`), leaves the head alone, and looks again.
 - Else `B1` performs the standard `Take -> Fence(self) -> Upload -> Clear(None) -> Drop(self)` recovery in the background, freeing its disk space and closing the single-copy vulnerability window.
-  It puts the tail together on the disk that holds the replica, or, if that takes no writes, on one that does, so that no other disk's failure keeps it from being uploaded.
+  It puts the tail together on the disk that holds the replica, and after a failed attempt on the next that takes writes, so that no other disk's failure keeps it from being uploaded, nor that one's being full or read-only.
   Its take is conditional on the head still naming `(E, B1, I1)` at the observed `head.epoch`, so that it never fences a live replacement writer, and failed attempts retry with bounded exponential backoff under `B1`'s stable per-replica self-drain holder.
   The head goes on naming `W`'s directory (`orphan_drain_keeps_home`): `B1` only uploads for the cell, and if it goes before it did, `W`'s host still has the cell and its log, to upload or to be told that `B1` is lost.
 

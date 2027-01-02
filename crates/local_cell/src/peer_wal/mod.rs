@@ -665,6 +665,8 @@ struct ActiveReplica {
     /// `<C>head` as its own take (bounded O(1) state per replica; exact `head.epoch` CAS protects
     /// against fencing any replacement writer).
     self_drain_holder: Option<u64>,
+    /// How often a disk was asked for to put its commits together on ([`PeerWalStore::staging_root`]).
+    stagings: usize,
     /// Earliest instant the orphan self-drainer may retry this replica after a failed attempt.
     drain_retry_at: Option<Instant>,
     /// Current exponential backoff between failed orphan self-drain attempts.
@@ -920,6 +922,7 @@ impl PeerWalStore {
             disconnected_at: None,
             drain_tx: drain_channel().0,
             self_drain_holder: None,
+            stagings: 0,
             drain_retry_at: None,
             drain_backoff: Duration::ZERO,
         });
@@ -1296,18 +1299,23 @@ impl PeerWalStore {
     }
 
     /// The directory of a disk on which to put the commits of `session`'s replica together, for
-    /// them to be uploaded: none if the store holds it no more. The replica's own disk, which has to
-    /// serve for it to be read whatever the others do; or, that one taking no writes, as its operator
-    /// said, one that does.
+    /// them to be uploaded: none if the store holds it no more. Of the disks that take writes, the
+    /// replica's own first, which has to serve for it to be read, whatever the others do, and the
+    /// next each time it is asked again: one may be full, or fail with nobody knowing yet.
     pub fn staging_root(&self, session: &ReplicaSession) -> Option<PathBuf> {
-        let cells = self.lock_cells();
-        let active = cells.get(&session.cell)?.active.as_ref()?;
+        let mut cells = self.lock_cells();
+        let active = cells.get_mut(&session.cell)?.active.as_mut()?;
         if active.session != session.id {
             return None;
         }
         let own = self.disks.get(active.disk_idx)?;
-        let takes = |disk: &&PeerWalDisk| disk.host_disk.accepts_writes();
-        let disk = std::iter::once(own).chain(&self.disks).find(takes).unwrap_or(own);
+        let others = self.disks.iter().enumerate().filter(|(idx, _)| *idx != active.disk_idx);
+        let all = std::iter::once(own).chain(others.map(|(_, disk)| disk));
+        let take: Vec<_> = all.filter(|disk| disk.host_disk.accepts_writes()).collect();
+        let asked = active.stagings;
+        active.stagings = asked.wrapping_add(1);
+        // None takes any: its own then says why.
+        let disk = asked.checked_rem(take.len()).and_then(|nth| take.get(nth)).unwrap_or(&own);
         Some(disk.root.clone())
     }
 
