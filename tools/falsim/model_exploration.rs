@@ -6639,16 +6639,6 @@ impl VmExecutor {
             return Ok(());
         }
         let named = self.versions_named_healed(idx)?;
-        let told = |id: &u64| cell.versions.iter().any(|v| v.id == *id);
-        let pruned = |v: &VersionSnapshot| {
-            v.maybe_pruned.is_some() && !v.maybe_dropped && !named.contains(&v.id)
-        };
-        if cell.late_keeps.contains_key(&cell.owner)
-            && cell.versions.iter().any(pruned)
-            && !named.iter().all(told)
-        {
-            self.report.milestone("told_version_dropped_late");
-        }
         if cell.block_image {
             for ver in cell.versions.iter().filter(|v| named.contains(&v.id)) {
                 for host in 1..=self.host_count() {

@@ -207,7 +207,8 @@ fn close_once_uploaded(daemon: &Arc<Daemon>, key: &Path, live: &Arc<LiveCell>) {
                 let _state = StateScope::enter(state_slot::UNATTENDED_UPLOAD, "uploading");
                 all_uploaded(&live, Tries::new(draining.clone())).await;
                 // Whoever comes back during the close waits for it: so what takes long goes before.
-                live.checkpointed_to_close().await;
+                // Nobody does while the daemon drains, which a checkpoint is not to hold up.
+                unless_draining(&mut draining, live.checkpointed_to_close()).await;
                 if bucket_cell::buggify!() {
                     unless_draining(&mut draining, bucket_cell::buggify::hold(STAYS_MOST)).await;
                 }

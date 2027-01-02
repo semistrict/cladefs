@@ -773,8 +773,9 @@ async fn nobody_waits_for_an_upload(wants: Wants) {
         guest.open_cell(cell.id()).await.unwrap();
         write(&guest, &mut cell, 1).await;
         guest.commit(Commit::Uploaded).await.unwrap();
-        // A head goes in a moment, the cell's blocks in minutes.
-        slow.set_wan(Duration::ZERO, 2 << 10);
+        // A head goes in a moment, the cell's blocks in minutes. What the bucket has, a host that
+        // takes the cell reads as fast as ever.
+        slow.set_uplink(2 << 10);
         write(&guest, &mut cell, 100).await;
         (cell, guest)
     };
@@ -815,7 +816,7 @@ async fn nobody_waits_for_an_upload(wants: Wants) {
     let got = within(Duration::from_secs(20), wanted).await;
     got.unwrap_or_else(|bound| panic!("the upload was waited for: {bound}")).unwrap();
     // Each left the upload to be done all the same.
-    link.set_wan(Duration::ZERO, 0);
+    link.set_uplink(0);
     let holder = if wants == Wants::Move { 3 } else { 2 };
     scene.retired(holder).await;
     if wants != Wants::Deletion {
