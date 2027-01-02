@@ -6,28 +6,28 @@
 //! epoch and root, and an owner of each part of the rest, which keeps that part's invariants: the
 //! room its extents take ([`Space`]), what it changed since its last commit ([`Uncommitted`]), the
 //! gate writes pass ([`Gate`]), its segments ([`Segments`]), its extents' own files
-//! ([`OwnFiles`]), what its next commit makes unreferenced ([`Unreferenced`]); cladefs: its
-//! write-ahead log's segments not yet acknowledged in the bucket ([`Queue`], TASK-165.9) and the
-//! frees it keeps ([`KeptExtents`]). cladefs: the state locked
+//! ([`OwnFiles`]), the files that nothing refers to any more ([`State::unreferenced`]); cladefs: its
+//! closed segments not yet acknowledged in the bucket ([`Queue`], TASK-165.9) and the
+//! frees it keeps ([`KeptExtents`]), and what its backup peer is to be sent ([`Capture`]). cladefs: the state locked
 //! ([`Locked`]), which the builds of the tests audit as it lets it go ([`State::audit`],
 //! TASK-160.16).
 
 #[cfg(any(test, feature = "audit"))]
 use crate::cell::covered;
+use crate::cell::capture::Capture;
 use crate::cell::{Info, NoSpace, TooSmall};
 use crate::dir::{Dir, File};
-use crate::durability::Syncs;
 use crate::extents::{Entry, Extents};
 use crate::framed::{Files, Framed};
 use crate::kept::{Kept, KeptExtents};
-use crate::layout::{Change, Data, EXTENTS, Extent, Piece, SegmentId, cell_dir, extent_path};
+use crate::layout::{Change, Data, Extent, Piece, SegmentId, extent_path, segment_path};
+use crate::queue::Queue;
 use crate::raw::RawFile;
 #[cfg(any(test, feature = "audit"))]
 use crate::segments::Recount;
 use crate::segments::{Segments, Unframed};
 use crate::shared::Shared;
 use crate::sync::{MutexGuard, rules};
-use crate::wal::Queue;
 use anyhow::{Error, bail};
 use extent_device::{ExtentId, NoExtent};
 use extent_frame::segment::CellId;
@@ -39,7 +39,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
 
 /// Lock-free atomic snapshot of `LocalCell` fields scraped by `/metrics` and `Uploader` lag checks
 /// so scrapes and lag checks never stall behind a commit holding `LocalCell::state` across disk
@@ -91,11 +90,15 @@ pub(crate) struct State<F> {
     pub segments: Segments<F>,
     /// The files of its extents stored on their own.
     pub own_files: OwnFiles<F>,
-    /// The files the next commit makes unreferenced.
-    pub unreferenced: Unreferenced,
-    /// cladefs: its write-ahead log's segments not yet acknowledged in the bucket, which the
-    /// uploader takes (TASK-165.9).
+    /// The paths of the files of the cell's alone that nothing it holds refers to any more: raw
+    /// files whose extents were sealed from them, or freed, and those of extents freed. They go as
+    /// the cell is tidied ([`Framing::tidy`]).
+    pub unreferenced: Vec<String>,
+    /// cladefs: its closed segments not yet acknowledged in the bucket, which the uploader takes
+    /// (TASK-165.9): none of an ephemeral cell's, which no bucket has.
     pub wal: Queue,
+    /// What its commits are kept for, if its backup peer is sent them.
+    pub capture: Option<Capture>,
     /// cladefs: whether it holds a version, which nothing writes (doc-7, Versions).
     pub version: bool,
     /// cladefs: the extents freed whose data stays.
@@ -112,9 +115,6 @@ pub(crate) struct State<F> {
     /// cladefs: what its guest was granted to hold, if anything: writes within it are never refused
     /// for room (board 14982).
     pub granted: Option<Granted>,
-    /// Counted on-disk size of an ephemeral cell's current `local-checkpoint` file, used to
-    /// reserve its transient rewrite copy (board 14993); 0 for bucket-kept cells.
-    pub checkpoint_bytes: u64,
     /// Lock-free snapshot updated on every [`Locked`] release so `/metrics` and lag checks never
     /// contend on `LocalCell::state` (board 7416).
     pub snapshot: Arc<StateSnapshot>,
@@ -148,27 +148,20 @@ impl bucket_cell::recovery::Places for Lengths {
 }
 
 /// cladefs: the segments closed whose framings are yet to run, in the order they closed, and
-/// whether a framer runs them, one after another (`wal`'s docs, TASK-165.9), with the looks ahead
-/// at parts of segments filling between them (TASK-400); and those it framed, written, not yet
-/// durable, since when the first of them waits, and whether a thread makes them durable, together
-/// (`segments::make_durable`, TASK-310).
+/// whether a framer runs them, one after another (TASK-165.9), with the looks ahead at parts of
+/// segments filling between them (TASK-400).
 pub(crate) struct Framing<F> {
     pub queue: std::collections::VecDeque<Job<F>>,
     pub running: bool,
     /// cladefs: whether the framer's thread reads a part looked at ahead, holding no lock
     /// (`Framer::see`, TASK-423).
     pub looking: bool,
-    pub written: Vec<(SegmentId, Arc<Framed<F>>)>,
-    /// Number of framed segments currently owned by `make_durable` outside `written` so backpressure
-    /// and framing limits count both queued and in-flight batches (review 256 #1397).
-    pub in_flight_sync: usize,
-    pub since: Option<Instant>,
-    pub syncing: bool,
-    /// Last transient OS error that requeued a frame job (`frame_as`) for retry (review 256 #1399).
-    pub frame_requeued: Option<Refused>,
-    /// Last transient OS error that requeued `written` for retry; used to bound pending durable
-    /// segments and apply commit backpressure preserving the OS errno (review 255 #1392).
-    pub sync_requeued: Option<Refused>,
+    /// The last transient OS error that queued a framing again (review 256 #1399).
+    pub refused: Option<Refused>,
+    /// Whether the framer is to remove what nothing refers to any more ([`State::unreferenced`]),
+    /// and, of an ephemeral cell, which the bucket has nothing of, the segments let go of and the
+    /// runs to give back.
+    pub tidy: bool,
 }
 
 /// cladefs: what a cell's framer does ([`Framing`]), in order: a look ahead at a part of a segment,
@@ -181,22 +174,11 @@ pub(crate) enum Job<F> {
 impl<F> Default for Framing<F> {
     fn default() -> Self {
         let queue = std::collections::VecDeque::new();
-        let written = Vec::new();
-        Self {
-            queue,
-            running: false,
-            looking: false,
-            written,
-            in_flight_sync: 0,
-            since: None,
-            syncing: false,
-            frame_requeued: None,
-            sync_requeued: None,
-        }
+        Self { queue, running: false, looking: false, refused: None, tidy: false }
     }
 }
 
-/// cladefs: work of a framing's that the host refused with a transient OS error, queued again.
+/// cladefs: a framing that the host refused with a transient OS error, queued again.
 pub(crate) struct Refused {
     raw: Option<i32>,
     kind: std::io::ErrorKind,
@@ -232,78 +214,20 @@ impl<F> Framing<F> {
         self.looking || self.queue.iter().any(|job| matches!(job, Job::See(..)))
     }
 
-    /// cladefs: segment `number`'s framing wrote `framed`, to be made durable.
-    pub fn wrote(&mut self, number: SegmentId, framed: Arc<Framed<F>>) {
-        self.written.push((number, framed));
-        self.since.get_or_insert_with(Instant::now);
+    /// Whether nothing of it runs, or waits to.
+    pub fn is_idle(&self) -> bool {
+        self.queue.is_empty() && !self.running && !self.tidy
     }
 
-    /// Total framed segments waiting for durable sync (both queued in `written` and currently in
-    /// flight inside `make_durable`; review 256 #1397).
-    pub fn pending_sync_len(&self) -> usize {
-        self.written.len() + self.in_flight_sync
-    }
-
-    /// cladefs: the segments framed, written, to be made durable together, and since when the first
-    /// of them waits: none left.
-    pub fn take_written(&mut self) -> (Vec<(SegmentId, Arc<Framed<F>>)>, Instant) {
-        let since = self.since.take().unwrap_or_else(Instant::now);
-        let taken = std::mem::take(&mut self.written);
-        self.in_flight_sync += taken.len();
-        (taken, since)
-    }
-
-    /// Records a transient OS error that requeued a `frame_as` job (review 256 #1399).
-    pub fn mark_frame_requeued(&mut self, refused: Refused) {
-        self.frame_requeued = Some(refused);
-    }
-
-    /// Clears `frame_requeued` once framing progresses or fails permanently.
-    pub fn clear_frame_requeued(&mut self) {
-        self.frame_requeued = None;
-    }
-
-    /// cladefs: puts `written`, whose durable sync failed transiently, back ahead of any framed
-    /// since so the syncer retries them in order (board 15015, review 255 #1392, review 256 #1397).
-    pub fn put_back_written(
-        &mut self,
-        mut written: Vec<(SegmentId, Arc<Framed<F>>)>,
-        since: Instant,
-        refused: Refused,
-    ) {
-        self.in_flight_sync = self.in_flight_sync.saturating_sub(written.len());
-        written.append(&mut self.written);
-        self.written = written;
-        self.since = Some(since);
-        self.sync_requeued = Some(refused);
-    }
-
-    /// Records that `count` in-flight sync segments finished (`Ok` or permanent `Err`).
-    pub fn finish_sync(&mut self, count: usize) {
-        self.in_flight_sync = self.in_flight_sync.saturating_sub(count);
-        self.sync_requeued = None;
-    }
-
-    /// Whether either framing or durable syncing has requeued work on a transient OS error.
-    pub fn has_retry_backlog(&self) -> bool {
-        self.sync_requeued.is_some() || self.frame_requeued.is_some()
-    }
-
-    /// Reconstructs the transient OS error that backed up durable segment syncing.
-    pub fn sync_error(&self) -> Option<Error> {
-        self.sync_requeued.as_ref().map(Refused::error)
-    }
-
-    /// cladefs: why framing or durable syncing is overdue, if either is ([`Refused::overdue`]).
+    /// cladefs: why framing is overdue, if it is ([`Refused::overdue`]).
     pub fn overdue(&self) -> Option<Error> {
-        let mut refused = self.sync_requeued.iter().chain(&self.frame_requeued);
-        refused.find(|refused| refused.overdue).map(Refused::error)
+        self.refused.as_ref().filter(|refused| refused.overdue).map(Refused::error)
     }
 
-    /// Reconstructs the transient OS error that backed up framing or durable syncing, preserving
-    /// its raw errno / `ErrorKind` for callers (review 255 #1392, review 256 #1399).
+    /// The transient OS error that a framing waits to be tried again after, if one does, its raw
+    /// errno / `ErrorKind` preserved for callers (review 255 #1392, review 256 #1399).
     pub fn retry_error(&self) -> Option<Error> {
-        self.sync_requeued.as_ref().or(self.frame_requeued.as_ref()).map(Refused::error)
+        self.refused.as_ref().map(Refused::error)
     }
 }
 
@@ -400,10 +324,37 @@ impl<F: File> State<F> {
             }
             Data::Own => {
                 self.own_files.forget(extent);
-                self.unreferenced.doomed.push(extent_path(extent));
+                // Kept for the record of the commit that made it, if that is yet to be made.
+                let (path, commit) = (extent_path(extent), self.epoch);
+                self.unreferenced.extend(match &mut self.capture {
+                    Some(capture) => capture.leave(commit, path),
+                    None => Some(path),
+                });
             }
             Data::Bucket(_) => {}
         }
+    }
+
+    /// Whether the cell's directory has files, or runs of them, that nothing it holds refers to any
+    /// more ([`State::take_untidy`]).
+    pub fn untidy(&self) -> bool {
+        !self.unreferenced.is_empty() || self.segments.has_waste()
+    }
+
+    /// The paths of the files that nothing the cell holds refers to any more, to be removed, and the
+    /// runs of an ephemeral cell's segments, to be given back. Whoever takes them says what is left
+    /// ([`State::untidied`]).
+    pub fn take_untidy(&mut self) -> (Vec<String>, Vec<(SegmentId, u64, u64)>) {
+        let reaped = self.segments.reap().into_iter().map(|(number, _)| segment_path(number));
+        let paths = std::mem::take(&mut self.unreferenced).into_iter().chain(reaped).collect();
+        (paths, self.segments.take_punches())
+    }
+
+    /// The host refused to remove the files at `paths`, and to give back `punches`, or reads hold
+    /// these up: they are tried again with what comes to go next.
+    pub fn untidied(&mut self, paths: Vec<String>, punches: Vec<(SegmentId, u64, u64)>) {
+        self.unreferenced.extend(paths);
+        self.segments.requeue_punches(punches);
     }
 
     /// cladefs: segment `segment`, closed, is acknowledged in the bucket, at `key`, and the extents
@@ -1250,9 +1201,6 @@ pub(crate) struct Uncommitted<F> {
     /// cladefs: the bytes of the extents open, each as far as its writes that finished took it,
     /// holes and all: what the next commit, sealing them, may copy (TASK-539.8).
     open_bytes: u64,
-    /// Number of `Change::Free(_)` entries staged in `changes`, tracked incrementally so updating
-    /// the ephemeral checkpoint reserve on batched frees is O(1) (board 14993, review 483 #3046).
-    freed_count: usize,
     /// Whether a commit without a root sealed extents that the root may not name, and none set one
     /// since ([`crate::LocalCell::take_back_waste`]).
     has_unnamed: bool,
@@ -1303,7 +1251,6 @@ impl<F> Default for Uncommitted<F> {
             in_flight_wasted: 0,
             capacity,
             open_bytes,
-            freed_count: 0,
             has_unnamed: false,
         }
     }
@@ -1381,11 +1328,6 @@ impl<F> Uncommitted<F> {
     /// is the cell's, not the guest's, and a version's commit records it.
     pub fn is_quiet(&self) -> bool {
         self.open.is_empty() && self.changes.is_empty() && !self.has_unnamed
-    }
-
-    /// How many frees are staged in `changes` waiting for the next commit (board 14993).
-    pub(crate) fn freed_count(&self) -> usize {
-        self.freed_count
     }
 
     /// cladefs: whether nothing changed since the last commit: no extent open, no free.
@@ -1749,9 +1691,6 @@ impl<F> Uncommitted<F> {
     }
 
     pub fn push(&mut self, change: Change) {
-        if matches!(change, Change::Free(_)) {
-            self.freed_count += 1;
-        }
         self.changes.push(change);
     }
 
@@ -1771,7 +1710,6 @@ impl<F> Uncommitted<F> {
         self.overwritten = 0;
         self.let_go = 0;
         self.open_bytes = 0;
-        self.freed_count = 0;
         std::mem::take(&mut self.changes)
     }
 
@@ -1785,8 +1723,6 @@ impl<F> Uncommitted<F> {
         assert_eq!(self.overwritten, overwritten, "written over");
         let own = self.open.values().filter(|open| matches!(open.packing, Packing::Own(_)));
         assert_eq!(self.own, own.count(), "the extents open in raw files of their own");
-        let freed = self.changes.iter().filter(|change| matches!(change, Change::Free(_))).count();
-        assert_eq!(self.freed_count, freed, "staged uncommitted frees");
         for (extent, open) in &self.open {
             assert!(open.opening <= self.openings, "{extent:?} opened past the openings");
             let entry = extents.get(extent).map(Entry::into_cow);
@@ -1860,33 +1796,22 @@ impl Gate {
 
 /// The files of a cell's extents stored on their own, sealed: those open, at most
 /// `Options::open_files` but for those reads use, the least lately read closing as more open; the
-/// bytes each takes; those written since the last commit, which its flush syncs, with their
-/// directory.
+/// bytes each takes.
 pub(crate) struct OwnFiles<F> {
     open: Files<ExtentId, F>,
     sizes: HashMap<ExtentId, u64>,
-    /// cladefs: in order, which their flush syncs them in, rather than the order of a map that
-    /// differs from one run to the next (TASK-79.79). Holds `Weak<F>` rather than `Arc<F>` so a
-    /// commit sealing many large extents never keeps unbounded open file handles past `open`'s
-    /// bound; `Syncs` reuses the handle if still cached in `open` or opens by path on demand
-    /// (board 12887).
-    unsynced: BTreeMap<ExtentId, std::sync::Weak<F>>,
-    /// Their directory, the cell's, and whether its entries changed since the last commit.
-    dir: String,
-    written: bool,
     /// cladefs: the cell's keys, which its files are read under (TASK-411.3).
     keys: Arc<bucket_cell::keys::Ring>,
 }
 
 impl<F: File> OwnFiles<F> {
-    /// `cell`'s, whose files take `sizes`, of which `limit` stay open, read under `keys`.
+    /// Those that take `sizes`, of which `limit` stay open, read under `keys`.
     pub fn new(
-        cell: u64,
         sizes: HashMap<ExtentId, u64>,
-        (limit, keys): (usize, Arc<bucket_cell::keys::Ring>),
+        limit: usize,
+        keys: Arc<bucket_cell::keys::Ring>,
     ) -> Self {
-        let (dir, open, unsynced) = (cell_dir(EXTENTS, cell), Files::new(limit), BTreeMap::new());
-        Self { open, sizes, unsynced, dir, written: false, keys }
+        Self { open: Files::new(limit), sizes, keys }
     }
 
     /// `extent`'s file, opened in `dir` if it isn't.
@@ -1909,39 +1834,22 @@ impl<F: File> OwnFiles<F> {
         Ok(self.open.insert(extent, file))
     }
 
-    /// `extent`'s file is `framed`, just written: its commit's flush syncs it, and its directory.
+    /// `extent`'s file is `framed`, just written.
     pub fn sealed(&mut self, extent: ExtentId, framed: Arc<Framed<F>>) {
         self.sizes.insert(extent, framed.size());
-        self.unsynced.insert(extent, Arc::downgrade(&framed.file));
         self.open.insert(extent, framed);
-        self.written = true;
     }
 
-    /// Records `extent`'s sealed own-extent file of `size` bytes whose handle was already closed
-    /// during staged sealing to stay within `Options::open_files`; flush syncs it by path and
-    /// reads reopen it on demand (board 15015, review 250).
+    /// `extent`'s file, just written, of `size` bytes, is closed already, for sealing many to stay
+    /// within `Options::open_files`: reads open it again (board 15015, review 250).
     pub fn sealed_evicted(&mut self, extent: ExtentId, size: u64) {
         self.sizes.insert(extent, size);
-        self.unsynced.insert(extent, std::sync::Weak::new());
-        self.written = true;
     }
 
     /// `extent`'s file goes: the extent was freed.
     pub fn forget(&mut self, extent: ExtentId) {
         self.open.remove(extent);
         self.sizes.remove(&extent);
-        self.unsynced.remove(&extent);
-    }
-
-    /// Adds to `syncs` what the next commit's flush syncs of them: the files written since the
-    /// last commit, and their directory.
-    pub fn take_syncs(&mut self, syncs: &mut Syncs<F>) {
-        for (extent, open) in std::mem::take(&mut self.unsynced) {
-            syncs.own_file(extent_path(extent), open);
-        }
-        if std::mem::take(&mut self.written) {
-            syncs.dir(self.dir.clone());
-        }
     }
 
     /// The bytes `extent`'s own file takes, if tracked.
@@ -1960,23 +1868,6 @@ impl<F: File> OwnFiles<F> {
     pub fn audit(&self, sealed: &HashSet<ExtentId>) {
         let files: HashSet<ExtentId> = self.sizes.keys().copied().collect();
         assert_eq!(&files, sealed, "the files of the extents sealed on their own");
-    }
-}
-
-/// What a cell's next commit makes unreferenced: files of the cell's, which it removes once it
-/// is durable.
-#[derive(Default)]
-pub(crate) struct Unreferenced {
-    /// Raw files whose extents were sealed from them, or freed, and files of extents' data no
-    /// extent is in any more: they wait for the cell's commits, in its queue of them, and are
-    /// forgotten with a failed cell's, as its next opening removes what nothing refers to.
-    pub doomed: Vec<String>,
-}
-
-impl Unreferenced {
-    /// Those of the commit: from now on, the next's.
-    pub fn take(&mut self) -> Self {
-        std::mem::take(self)
     }
 }
 

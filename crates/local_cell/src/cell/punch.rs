@@ -2,7 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Read pins, local punch planning, recovery and acknowledgement.
+//! What a cell gives back to the host's disk of segments that stay ([`give_back`]), once no read is
+//! in them ([`PunchPins`]); and its plans for those closed that its bucket doesn't have yet.
 
 use super::*;
 use crate::layout::LocalPunchTail;
@@ -13,7 +14,12 @@ use crate::layout::LocalPunchTail;
 /// gather `[S ..= F]` in a single pass without deadlocking (High #8).
 const MAX_PUNCH_SPAN_SEGMENTS: usize = 16;
 
-/// In-memory mirror of `<cell_dir>/local-punch` (`crate::layout::LocalPunchTail`, board 17310).
+/// The most extents a cell has given back of segments that its bucket doesn't have yet, each of
+/// which a hand-over's index names.
+pub(crate) const MAX_PUNCHED_EXTENTS: usize = 1 << 16;
+
+/// What was given back of a cell's closed segments that its bucket doesn't have yet (board 17310),
+/// which a hand-over's index says too ([`LocalPunchTail`]).
 #[derive(Default)]
 pub(super) struct LocalPunchState {
     punched_through_commit: u64,
@@ -26,8 +32,8 @@ pub(super) struct LocalPunchState {
     /// Whole-part byte ranges whose `FALLOC_FL_PUNCH_HOLE` failed transiently or was deferred by
     /// a read pin; retried on the next wake so transient errors never disable reclamation.
     pending_reclaim: BTreeSet<(u64, u64, u64)>,
-    /// Highest `local_durable` already scanned by `punch_dead_local_segments`.
-    last_scanned_durable: u64,
+    /// The last commit when `punch_dead_local_segments` last looked at every segment.
+    last_scanned: u64,
 }
 
 /// Active read pins per ephemeral segment number, shared across all openings of a cell directory
@@ -86,7 +92,52 @@ impl Drop for ReadPins {
     }
 }
 
-/// Seal-to-free dependencies in WAL order. Recovery checks the sorted spans once;
+/// Gives back `punches`, runs of closed segments that nothing reads any more, to the host's disk.
+/// Returns those that are to be given back later: those of a segment that a read located is in
+/// ([`PunchPins`], board 15828), and those the host refused.
+///
+/// `cached` is [`Segments::closed_file_cached`], called holding no other lock than its own.
+pub(super) fn give_back<D: Dir>(
+    dir: &D,
+    pins: &PunchPins,
+    punches: Vec<(SegmentId, u64, u64)>,
+    mut cached: impl FnMut(SegmentId) -> Option<Option<Arc<D::File>>>,
+) -> Vec<(SegmentId, u64, u64)> {
+    let mut by_segment: BTreeMap<SegmentId, Vec<(u64, u64)>> = BTreeMap::new();
+    for (segment, offset, len) in punches.into_iter().filter(|&(_, _, len)| len > 0) {
+        by_segment.entry(segment).or_default().push((offset, len));
+    }
+    let mut later = Vec::new();
+    for (segment, runs) in by_segment {
+        let whole = runs.iter().map(|&(offset, len)| (segment, offset, len));
+        if pins.is_pinned(segment.number) {
+            later.extend(whole);
+            continue;
+        }
+        let file = match cached(segment).flatten() {
+            Some(file) => file,
+            None => match dir.open(&segment_path(segment), true) {
+                Ok(file) => Arc::new(file),
+                // Nothing of it is left to give back.
+                Err(err) if not_found(&err) => continue,
+                Err(err) => {
+                    log::warn!("extent store: opening {segment:?} to give back its runs: {err:#}");
+                    later.extend(whole);
+                    continue;
+                }
+            },
+        };
+        for (offset, len) in runs {
+            if let Err(err) = file.punch(offset, len) {
+                log::warn!("extent store: giving back {len} bytes at {offset} of {segment:?}: {err:#}");
+                later.push((segment, offset, len));
+            }
+        }
+    }
+    later
+}
+
+/// Seal-to-free dependencies in the order of the segments. A brought index's are checked once, sorted;
 /// planning also has to consider dependencies on either side of a proposed span.
 #[derive(Default)]
 struct PunchSpans(BTreeMap<usize, usize>);
@@ -132,7 +183,7 @@ impl PunchSpans {
                     let new_end = end.max(f_idx);
                     ensure!(
                         Self::fits(start, new_end),
-                        "recovered local-punch dependency chain [{start}..={new_end}] \
+                        "brought punch dependency chain [{start}..={new_end}] \
                          exceeds MAX_PUNCH_SPAN_SEGMENTS ({MAX_PUNCH_SPAN_SEGMENTS})"
                     );
                     cur_span = Some((start, new_end));
@@ -140,7 +191,7 @@ impl PunchSpans {
                 _ => {
                     ensure!(
                         Self::fits(s_idx, f_idx),
-                        "recovered local-punch dependency [{s_idx}..={f_idx}] exceeds \
+                        "brought punch dependency [{s_idx}..={f_idx}] exceeds \
                          MAX_PUNCH_SPAN_SEGMENTS ({MAX_PUNCH_SPAN_SEGMENTS})"
                     );
                     cur_span = Some((s_idx, f_idx));
@@ -152,29 +203,25 @@ impl PunchSpans {
 }
 
 impl LocalPunchState {
-    pub(super) fn recover<D: Dir>(
-        dir: &D,
+    /// What was given back of the segments of a cell brought from another host, as its index says:
+    /// `tail`, checked against `wal`, the segments' footers, which are authentic.
+    pub(super) fn of_index<F: File>(
         tail: Option<LocalPunchTail>,
         wal: &Wal<u64>,
         found: Option<&bucket_cell::TakenCell>,
         cell: CellId,
         extents: &Extents,
-        segments: &mut Segments<D::File>,
+        segments: &mut Segments<F>,
     ) -> Result<Self, Error> {
-        // Cross-check every extent recorded in `tail`, if there is one, against the
-        // HMAC-SHA256-authenticated `wal.segments()` footers, computing exact per-segment covering
-        // commits `punched_through_by_seg` (board 17310).
+        // The exact covering commit of each segment, `punched_through_by_seg` (board 17310).
         let mut local_punch = LocalPunchState::default();
         let Some(tail) = tail else { return Ok(local_punch) };
         let cold_acked = found.and_then(|s| s.last_commit).map_or(0, epoch_of);
-        if cold_acked >= tail.punched_through_commit || wal.segments().len() == 0 {
-            // Cold object storage already acknowledged past `punched_through_commit`;
-            // remove the obsolete `local-punch` tail cleanly.
-            let _ = dir.remove(crate::layout::LOCAL_PUNCH);
-        } else {
+        // What the bucket has past them, nothing was given back of.
+        if cold_acked < tail.punched_through_commit && wal.segments().len() != 0 {
             // Build authenticated seal -> free map across `wal.segments()` respecting
             // `MakeVersion` cuts and continuation boundaries (H1a) so tampered or
-            // un-gatherable `local-punch` entries are refused on recovery.
+            // un-gatherable entries are refused.
             let wal_segs: Vec<_> = wal.segments().collect();
             let mut sealed_in: HashMap<ExtentId, (usize, u64)> = HashMap::new();
             let mut freed_after: HashMap<ExtentId, (usize, u64, usize, u64)> = HashMap::new();
@@ -184,7 +231,7 @@ impl LocalPunchState {
                 let is_cont = prev_continued || footer.contents.continued.is_some();
                 prev_continued = footer.contents.continued.is_some();
                 if is_cont {
-                    // Never anchor or bridge a persisted punch across a multi-segment
+                    // Never anchor or bridge a punch across a multi-segment
                     // continuation (H1a).
                     sealed_in.clear();
                     continue;
@@ -212,21 +259,21 @@ impl LocalPunchState {
             for &ext in &tail.punched_extents {
                 ensure!(
                     ext.cell == cell.id,
-                    "local-punch names foreign cell extent {ext:?} in cell {}",
+                    "the cell's index gives back foreign cell extent {ext:?} in cell {}",
                     cell.id
                 );
-                ensure!(extents.get(&ext).is_none(), "local-punch names still-live extent {ext:?}");
+                ensure!(extents.get(&ext).is_none(), "the cell's index gives back still-live extent {ext:?}");
                 if unuploaded_runs.contains(&ext) {
                     let Some(&(seal_idx, seal_seg, free_idx, free_commit)) = freed_after.get(&ext)
                     else {
                         bail!(
-                            "local-punch names unfreed, continuation-crossing, or \
+                            "the cell's index gives back unfreed, continuation-crossing, or \
                              version-pinned extent {ext:?}"
                         );
                     };
                     ensure!(
                         free_commit <= tail.punched_through_commit,
-                        "local-punch extent {ext:?} freed at {free_commit} past \
+                        "the index's punched extent {ext:?} freed at {free_commit} past \
                          punched_through_commit {}",
                         tail.punched_through_commit
                     );
@@ -241,8 +288,7 @@ impl LocalPunchState {
                 }
             }
             // Verify recovered transitive punch chains respect `MAX_PUNCH_SPAN_SEGMENTS`
-            // (16 <= IN_FLIGHT/2) so recovery can never restore an un-gatherable chain
-            // (H1a).
+            // (16 <= IN_FLIGHT/2) so that no un-gatherable chain is taken over (H1a).
             recovered_deps.validate()?;
             local_punch.punched_through_commit = tail.punched_through_commit;
             local_punch.punched_extents = tail.punched_extents;
@@ -252,6 +298,12 @@ impl LocalPunchState {
 }
 
 impl<D: Dir> LocalCell<D> {
+    /// [`give_back`], holding no lock.
+    fn give_back(&self, punches: Vec<(SegmentId, u64, u64)>) -> Vec<(SegmentId, u64, u64)> {
+        let cached = |segment| self.lock().segments.closed_file_cached(segment);
+        give_back(&*self.dir, &self.punch_pins, punches, cached)
+    }
+
     /// What was punched out of its segments' data, if anything was.
     pub(super) fn punched(&self) -> Option<LocalPunchTail> {
         let punch = self.local_punch.lock().unwrap();
@@ -266,7 +318,7 @@ impl<D: Dir> LocalCell<D> {
         state: &mut State<D::File>,
         numbers: &[u64],
         after: Option<u64>,
-    ) -> bool {
+    ) {
         let wal_empty = state.wal.is_empty();
         if self.local_punch_enabled && wal_empty {
             state.segments.set_sector_in_place(false);
@@ -284,20 +336,11 @@ impl<D: Dir> LocalCell<D> {
                 || wal_empty)
         {
             *punch = LocalPunchState::default();
-            true
-        } else {
-            false
         }
     }
 
-    pub(super) fn remove_punch_tail(&self) {
-        // Best-effort cleanup of obsolete `local-punch` once cold ack passes it; any
-        // leftover file is also pruned on next open.
-        let _ = self.dir.remove(crate::layout::LOCAL_PUNCH);
-    }
-
-    /// Whether closed local segment `number` has had dead 1 MiB parts punched out via
-    /// `local-punch` (board 17310) and therefore MUST be repacked by the pre-upload coalescer.
+    /// Whether closed local segment `number` has had dead 1 MiB parts punched out (board 17310)
+    /// and therefore MUST be repacked by the pre-upload coalescer.
     pub(crate) fn is_segment_punched(&self, number: u64) -> bool {
         self.local_punch.lock().unwrap().punched_segments.contains(&number)
     }
@@ -316,28 +359,25 @@ impl<D: Dir> LocalCell<D> {
     /// Reclaims local EBS/PVC blocks on bucket-backed cells by punching
     /// whole 1 MiB `extent_frame::PART` parts (or an entire `< 1 MiB` final part) whose
     /// overlapping runs are 100% dead inside closed, untaken, non-continuation
-    /// `Encryption::Sectors` segments, freed by a locally durable commit within
+    /// `Encryption::Sectors` segments, freed by a commit within
     /// `MAX_PUNCH_SPAN_SEGMENTS` with no intervening `MakeVersion` cut (board 17310).
     ///
     /// Every surviving extent remains inside an untouched 1 MiB part with its full HMAC-SHA256
-    /// part MAC intact. Always persists `<cell_dir>/local-punch` atomically via `Dir::replace`
-    /// (bounded by `MAX_LOCAL_PUNCH_BYTES`) BEFORE punching any bytes, and runs disk I/O strictly
-    /// outside `self.state()` and off the guest `fsync` reply path.
+    /// part MAC intact. Runs disk I/O strictly outside `self.state()` and off the guest `fsync` reply
+    /// path.
     ///
     /// Returns the total bytes punched on disk.
     pub async fn punch_dead_local_segments(&self) -> Result<u64, Error> {
         if !self.local_punch_enabled {
             return Ok(0);
         }
-        let storage =
-            crate::layout::storage_for(|| self.dir.host(), self.bucket_ratchet.as_deref());
         crate::upload::blocking(|| -> Result<u64, Error> {
-            let local_durable = self.durability.with(Mutex::lock).local();
+            let committed = self.lock().epoch;
             // Step 0: Retry any previously deferred/failed punch ranges outside `self.state()`.
             let mut punched_bytes: u64 = 0;
             let retry_ranges: Vec<(SegmentId, u64, u64)> = {
                 let mut punch = self.local_punch.lock().unwrap();
-                if local_durable <= punch.last_scanned_durable && punch.pending_reclaim.is_empty() {
+                if committed <= punch.last_scanned && punch.pending_reclaim.is_empty() {
                     return Ok(0);
                 }
                 std::mem::take(&mut punch.pending_reclaim)
@@ -362,7 +402,7 @@ impl<D: Dir> LocalCell<D> {
             }
             let (already_punched, skip_scan) = {
                 let punch = self.local_punch.lock().unwrap();
-                if local_durable <= punch.last_scanned_durable {
+                if committed <= punch.last_scanned {
                     (BTreeSet::new(), true)
                 } else {
                     (punch.punched_extents.clone(), false)
@@ -373,7 +413,7 @@ impl<D: Dir> LocalCell<D> {
             }
 
             // Step 1: Under `state` lock (microseconds, ZERO disk I/O), snapshot up to
-            // `MAX_PUNCH_SCAN_SEGMENTS` durable closed segments starting at the first untaken
+            // `MAX_PUNCH_SCAN_SEGMENTS` closed segments starting at the first untaken
             // segment, and enable in-place `Encryption::Sectors` framing while a backlog exists.
             const MAX_PUNCH_SCAN_SEGMENTS: usize = 64;
             let (queued_meta, truncated_scan, initial_prev_cont): (
@@ -382,12 +422,7 @@ impl<D: Dir> LocalCell<D> {
                 bool,
             ) = {
                 let mut state = self.state()?;
-                let mut iter = state
-                    .wal
-                    .queued_segments()
-                    .iter()
-                    .take_while(|q| q.last_commit <= local_durable)
-                    .peekable();
+                let mut iter = state.wal.queued_segments().iter().peekable();
                 // Preserve continuation state across any skipped taken prefix so the untaken
                 // ending segment of a split continuation is NEVER eligible for punching (H1).
                 let mut prev_taken_cont = false;
@@ -462,7 +497,7 @@ impl<D: Dir> LocalCell<D> {
             }
             if segs.len() < 2 {
                 if !incomplete_scan {
-                    self.local_punch.lock().unwrap().last_scanned_durable = local_durable;
+                    self.local_punch.lock().unwrap().last_scanned = committed;
                 }
                 return Ok(punched_bytes);
             }
@@ -597,58 +632,25 @@ impl<D: Dir> LocalCell<D> {
             }
             if part_punches.is_empty() {
                 if !incomplete_scan {
-                    self.local_punch.lock().unwrap().last_scanned_durable = local_durable;
+                    self.local_punch.lock().unwrap().last_scanned = committed;
                 }
                 return Ok(punched_bytes);
             }
 
-            // Step 4: Enforce the shared `MAX_LOCAL_PUNCH_BYTES` bound before persisting so a long
-            // overwrite backlog can never produce a journal larger than recovery accepts.
-            let (accepted_punches, encoded) = {
-                let punch = self.local_punch.lock().unwrap();
-                let mut merged_extents = punch.punched_extents.clone();
-                let mut merged_through = punch.punched_through_commit;
-                let mut accepted = Vec::new();
-                // Each `ExtentId` serializes as 16 bytes in fixint bincode; reserve 1 KiB headroom
-                // for header/length/CRC.
-                const EXTENT_WIRE_BYTES: usize = 16;
-                const HEADER_HEADROOM: usize = 1024;
-                let max_extents = crate::layout::MAX_LOCAL_PUNCH_BYTES
-                    .saturating_sub(HEADER_HEADROOM)
-                    / EXTENT_WIRE_BYTES;
-                for pp in part_punches {
-                    if merged_extents.len().saturating_add(pp.new_extents.len()) > max_extents {
-                        break;
-                    }
-                    for &ext in &pp.new_extents {
-                        merged_extents.insert(ext);
-                    }
-                    merged_through = merged_through.max(pp.free_commit);
-                    accepted.push(pp);
-                }
-                if accepted.is_empty() {
-                    return Ok(punched_bytes);
-                }
-                let encoded = crate::layout::LocalPunchTail {
-                    punched_through_commit: merged_through,
-                    punched_extents: merged_extents,
-                }
-                .encode_for_storage(storage)?;
-                if encoded.len() > crate::layout::MAX_LOCAL_PUNCH_BYTES {
-                    return Ok(punched_bytes);
-                }
-                (accepted, encoded)
+            // Step 4: No more than a hand-over's index may name.
+            let accepted_punches = {
+                let mut punched = self.local_punch.lock().unwrap().punched_extents.clone();
+                let fits = |part: &PartPunch| {
+                    punched.extend(&part.new_extents);
+                    punched.len() <= MAX_PUNCHED_EXTENTS
+                };
+                part_punches.into_iter().take_while(fits).collect::<Vec<_>>()
             };
+            if accepted_punches.is_empty() {
+                return Ok(punched_bytes);
+            }
 
-            // Step 5: Persist updated `local-punch` tail atomically via `Dir::replace` BEFORE
-            // punching any part on disk (avoids stale `local-punch.tmp` on crash/transient error).
-            self.dir
-                .replace(crate::layout::LOCAL_PUNCH, &encoded)
-                .context("publishing local-punch tail")?;
-            self.dir.sync_dir("").context("syncing cell dir for local-punch tail")?;
-            bucket_cell::buggify::maybe_yield_sync("local_cell::punch_after_persist");
-
-            // Step 6: Under `state` lock, filter out any segment the uploader raced to take, mark
+            // Step 5: Under `state` lock, filter out any segment the uploader raced to take, mark
             // surviving targets punched in `segments` + `local_punch`, and collect their 1 MiB
             // part ranges.
             let mut to_punch: Vec<(SegmentId, u64, u64)> = Vec::new();
@@ -664,7 +666,7 @@ impl<D: Dir> LocalCell<D> {
                     .collect();
                 let mut punch = self.local_punch.lock().unwrap();
                 if !incomplete_scan {
-                    punch.last_scanned_durable = local_durable;
+                    punch.last_scanned = committed;
                 }
                 for pp in accepted_punches {
                     if taken_set.contains(&pp.seg_num) || self.punch_pins.is_pinned(pp.seg_num) {

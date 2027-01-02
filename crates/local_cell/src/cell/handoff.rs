@@ -7,47 +7,39 @@
 use super::*;
 
 impl<D: Dir> LocalCell<D> {
-    /// cladefs: the segments of the write-ahead log not yet taken, oldest first, `limit` of them at
-    /// most, for the uploader, which has them until it says they are acknowledged
+    /// cladefs: the cell's closed segments not yet taken, oldest first, `limit` of them at most, for
+    /// the uploader, which has them until it says they are acknowledged
     /// ([`LocalCell::acknowledged`]): the rest it takes later, their files not opened meanwhile.
-    /// Only those whose commits are durable ([`LocalCell::uploadable`]). Those being framed it
-    /// waits for, holding no lock: each framing ends itself, whatever comes next, which may be
-    /// nothing, as after a write that closed one for want of room (TASK-150.2, TASK-153.8).
-    /// cladefs: until it wrote their framed files, not until it made them durable, which their raw
-    /// files and logs stand for meanwhile, until the commits their footers name are (TASK-384).
+    /// Those being framed it waits for, holding no lock: each framing ends itself, whatever comes
+    /// next, which may be nothing, as after a write that closed one for want of room (TASK-150.2,
+    /// TASK-153.8).
     pub async fn closed(&self, limit: usize) -> Result<Vec<Closed<D::File>>, Error> {
-        let to_wait: Vec<SegmentId> = {
-            let state = self.state()?;
-            let durable = self.uploadable();
-            let segments = &state.segments;
-            let deferred = &state.deferred;
-            state
-                .wal
-                .pending_writing(durable, limit, |number| {
-                    // When Shuttle tests turn `framings_end_themselves` off (board 13424),
-                    // segments in `state.deferred` have not started framing yet; waiting on
-                    // them would deadlock instead of surfacing the missing segment to the
-                    // caller.
-                    let segment = SegmentId { cell: self.cell.id, number };
-                    segments.is_writing(segment) && !deferred.iter().any(|u| u.number() == segment)
-                })
-                .into_iter()
-                .map(|number| SegmentId { cell: self.cell.id, number })
-                .collect()
-        };
-        if !to_wait.is_empty() {
-            self.wait_for_writings(to_wait).await?;
-        }
-        self.take_closed(limit)
+        let framing = self.being_framed(&*self.state()?, limit);
+        self.wait_framed_all(framing).await?;
+        let taken = self.take_closed_or_pending(limit).await?;
+        Ok(taken.closed)
     }
 
-    /// Atomically takes up to `limit` ready durable WAL segments and reports whether an untaken
-    /// durable segment is still being framed in the background or deferred on the caller-thread
-    /// path (review 250 #1343, review 255 #1389).
+    /// Those of the first `limit` segments not yet taken that are being framed.
+    fn being_framed(&self, state: &State<D::File>, limit: usize) -> Vec<SegmentId> {
+        let segment = |number| SegmentId { cell: self.cell.id, number };
+        let framing = state.wal.being_framed(limit, |number| {
+            // When Shuttle tests turn `framings_end_themselves` off (board 13424), segments in
+            // `state.deferred` have not started framing yet; waiting on them would deadlock instead
+            // of surfacing the missing segment to the caller.
+            let deferred = state.deferred.iter().any(|closed| closed.number() == segment(number));
+            state.segments.is_framing(segment(number)) && !deferred
+        });
+        framing.into_iter().map(segment).collect()
+    }
+
+    /// Atomically takes up to `limit` closed segments that are framed, and reports whether an
+    /// untaken one is still being framed in the background or deferred on the caller-thread path
+    /// (review 250 #1343, review 255 #1389).
     ///
-    /// Checking `pending_writing` under the same `state` lock as `wal.take` eliminates any wakeup
-    /// race with `Framer::wrote` notifying `segment_written`: if `waiting_for_background_framer`
-    /// is `true`, a background framer thread is running and will notify `segment_written` when it
+    /// Looking for those under the same `state` lock as `wal.take` eliminates any wakeup race with
+    /// `Framer::framing_ended` notifying `segment_written`: if `waiting_for_background_framer` is
+    /// `true`, a background framer thread is running and will notify `segment_written` when it
     /// finishes (or fails). If caller-thread framing deferred an error, `deferred_retry` is set so
     /// the uploader schedules a retry timer independently of admitting any ready prefix.
     pub(crate) async fn take_closed_or_pending(
@@ -58,121 +50,47 @@ impl<D: Dir> LocalCell<D> {
             let mut state = self.state()?;
             let state = &mut *state;
             let deferred_err = self.kick_framing(state);
-            let durable = self.uploadable();
             let segments = &state.segments;
-            let writing = |number| segments.is_writing(SegmentId { cell: self.cell.id, number });
-            let taken: Vec<(u64, Option<Footer>, bool, u64)> =
-                (state.wal.take(durable, writing, limit))
-                    .into_iter()
-                    .map(|queued| {
-                        (queued.number, queued.footer.clone(), queued.restamped, queued.data_len())
-                    })
-                    .collect();
-            let taken_numbers: Vec<u64> = taken.iter().map(|(number, ..)| *number).collect();
+            let framing = |number| segments.is_framing(SegmentId { cell: self.cell.id, number });
+            let taken: Vec<Taken> = (state.wal.take(framing, limit).into_iter())
+                .map(|queued| Taken {
+                    number: queued.number,
+                    footer: queued.footer.clone(),
+                    restamped: queued.restamped,
+                    data_len: queued.data_len(),
+                })
+                .collect();
+            let numbers: Vec<u64> = taken.iter().map(|taken| taken.number).collect();
             let mut closed = Vec::with_capacity(taken.len());
-            let mut open_deferred = false;
-            for (i, (number, footer, restamped, data_len)) in taken.into_iter().enumerate() {
-                let opened_one = (|| -> Result<Closed<D::File>, Error> {
-                    let segment = SegmentId { cell: self.cell.id, number };
-                    let file = state.segments.framed_file(&*self.dir, segment)?.file.clone();
-                    let footer = match footer {
-                        Some(footer) => footer,
-                        None => {
-                            let Some((_, raw_footer)) =
-                                crate::framed::read_frame(&*file, &self.keys.of(self.cell.id))?
-                            else {
-                                bail!("segment {} framed file tail unreadable", Short(number));
-                            };
-                            crate::segments::segment_footer(&raw_footer)?
-                                .ok_or_else(|| anyhow!("segment {} has no footer", Short(number)))?
-                        }
-                    };
-                    let keys = self.keys.clone();
-                    let bucket_format =
-                        bucket_layout_format(self.dir.host(), self.bucket_ratchet.as_deref())?;
-                    let cell_id = self.cell.id;
-                    let mut own = Vec::with_capacity(footer.contents.own.len());
-                    for (extent, location) in footer.own() {
-                        let path = extent_path(extent);
-                        let size = match state.own_files.size(extent) {
-                            Some(size) => size,
-                            None => state.own_files.file(&*self.dir, extent)?.size(),
-                        };
-                        let dir = self.dir.clone();
-                        let own_keys = Arc::clone(&keys);
-                        own.push(crate::uploads::ClosedOwn::new(
-                            location.key.to_string(),
-                            size,
-                            move || {
-                                let file = dir.open(&path, true)?;
-                                let object = crate::framed::read_object_exact(&file, size)?;
-                                crate::uploads::restamp_own_if_older(
-                                    object,
-                                    &own_keys,
-                                    cell_id,
-                                    bucket_format,
-                                )
-                            },
-                        ));
-                    }
-                    let unchecked_sectors = state.segments.is_unchecked_sectors(segment);
-                    Ok(Closed {
-                        number,
-                        footer,
-                        file,
-                        own,
-                        restamped,
-                        keys,
-                        data_len,
-                        bucket_format,
-                        unchecked_sectors,
-                    })
-                })();
-                match opened_one {
+            for (i, taken) in taken.into_iter().enumerate() {
+                let number = taken.number;
+                match self.open_taken(state, taken) {
                     Ok(item) => closed.push(item),
                     Err(err) if !closed.is_empty() && is_transient_io(&err) => {
                         // Keep the already-opened prefix and untake only the unopened suffix so
                         // descriptor exhaustion on a later segment cannot prevent uploading and
                         // releasing earlier segments (review 257 #1406).
                         log::warn!(
-                            "extent store: opening WAL segment {} failed transiently ({err:#}); \
-                             uploading {} already-opened segment(s) first",
+                            "extent store: opening segment {} to upload it failed for now \
+                             ({err:#}): uploading the {} before it first",
                             Short(number),
                             closed.len()
                         );
-                        state.wal.untake(&taken_numbers[i..]);
-                        open_deferred = true;
-                        break;
+                        state.wal.untake(&numbers[i..]);
+                        return Ok(ClosedForUpload {
+                            closed,
+                            waiting_for_background_framer: false,
+                            deferred_retry: true,
+                        });
                     }
                     Err(err) => {
-                        state.wal.untake(&taken_numbers);
+                        state.wal.untake(&numbers);
                         return Err(err);
                     }
                 }
             }
-            if open_deferred {
-                return Ok(ClosedForUpload {
-                    closed,
-                    waiting_for_background_framer: false,
-                    deferred_retry: true,
-                });
-            }
-            let remaining = limit.saturating_sub(closed.len());
-            let has_pending_writing = if remaining > 0 {
-                let segments = &state.segments;
-                let deferred = &state.deferred;
-                !state
-                    .wal
-                    .pending_writing(durable, remaining, |number| {
-                        let segment = SegmentId { cell: self.cell.id, number };
-                        segments.is_writing(segment)
-                            && !deferred.iter().any(|u| u.number() == segment)
-                    })
-                    .is_empty()
-            } else {
-                false
-            };
-            if !has_pending_writing {
+            let room = limit.saturating_sub(closed.len());
+            if room == 0 || self.being_framed(state, room).is_empty() {
                 return Ok(ClosedForUpload {
                     closed,
                     waiting_for_background_framer: false,
@@ -180,7 +98,7 @@ impl<D: Dir> LocalCell<D> {
                 });
             }
             let overdue = self.framings_overdue(state);
-            if (state.framing.running || state.framing.syncing) && overdue.is_none() {
+            if state.framing.running && overdue.is_none() {
                 return Ok(ClosedForUpload {
                     closed,
                     waiting_for_background_framer: true,
@@ -202,91 +120,57 @@ impl<D: Dir> LocalCell<D> {
         })
     }
 
-    fn take_closed(&self, limit: usize) -> Result<Vec<Closed<D::File>>, Error> {
-        crate::upload::blocking(|| {
-            let mut state = self.state()?;
-            let state = &mut *state;
-            // cladefs: and framed: its framed file is what is uploaded.
-            let segments = &state.segments;
-            let writing = |number| segments.is_writing(SegmentId { cell: self.cell.id, number });
-            let taken: Vec<(u64, Option<Footer>, bool, u64)> =
-                (state.wal.take(self.uploadable(), writing, limit))
-                    .into_iter()
-                    .map(|queued| {
-                        (queued.number, queued.footer.clone(), queued.restamped, queued.data_len())
-                    })
-                    .collect();
-            let taken_numbers: Vec<u64> = taken.iter().map(|(number, ..)| *number).collect();
-            let opened = (|| -> Result<Vec<Closed<D::File>>, Error> {
-                let mut closed = Vec::with_capacity(taken.len());
-                for (number, footer, restamped, data_len) in taken {
-                    let segment = SegmentId { cell: self.cell.id, number };
-                    let file = state.segments.framed_file(&*self.dir, segment)?.file.clone();
-                    let footer = match footer {
-                        Some(footer) => footer,
-                        None => {
-                            let Some((_, raw_footer)) =
-                                crate::framed::read_frame(&*file, &self.keys.of(self.cell.id))?
-                            else {
-                                bail!("segment {} framed file tail unreadable", Short(number));
-                            };
-                            crate::segments::segment_footer(&raw_footer)?
-                                .ok_or_else(|| anyhow!("segment {} has no footer", Short(number)))?
-                        }
-                    };
-                    let keys = self.keys.clone();
-                    let bucket_format =
-                        bucket_layout_format(self.dir.host(), self.bucket_ratchet.as_deref())?;
-                    let cell_id = self.cell.id;
-                    let mut own = Vec::with_capacity(footer.contents.own.len());
-                    for (extent, location) in footer.own() {
-                        let path = extent_path(extent);
-                        let size = match state.own_files.size(extent) {
-                            Some(size) => size,
-                            None => state.own_files.file(&*self.dir, extent)?.size(),
-                        };
-                        let dir = self.dir.clone();
-                        let own_keys = Arc::clone(&keys);
-                        own.push(crate::uploads::ClosedOwn::new(
-                            location.key.to_string(),
-                            size,
-                            move || {
-                                let file = dir.open(&path, true)?;
-                                let object = crate::framed::read_object_exact(&file, size)?;
-                                crate::uploads::restamp_own_if_older(
-                                    object,
-                                    &own_keys,
-                                    cell_id,
-                                    bucket_format,
-                                )
-                            },
-                        ));
-                    }
-                    let unchecked_sectors = state.segments.is_unchecked_sectors(segment);
-                    closed.push(Closed {
-                        number,
-                        footer,
-                        file,
-                        own,
-                        restamped,
-                        keys,
-                        data_len,
-                        bucket_format,
-                        unchecked_sectors,
-                    });
-                }
-                Ok(closed)
-            })();
-            if opened.is_err() {
-                // Restore `taken` flags if opening any framed or own-extent file failed
-                // transiently so the next gather does not skip these WAL segments (review 245).
-                state.wal.untake(&taken_numbers);
+    /// `taken`, its files open, for its upload.
+    fn open_taken(
+        &self,
+        state: &mut State<D::File>,
+        taken: Taken,
+    ) -> Result<Closed<D::File>, Error> {
+        let Taken { number, footer, restamped, data_len } = taken;
+        let segment = SegmentId { cell: self.cell.id, number };
+        let file = state.segments.framed_file(&*self.dir, segment)?.file.clone();
+        let footer = match footer {
+            Some(footer) => footer,
+            None => {
+                let Some((_, raw_footer)) =
+                    crate::framed::read_frame(&*file, &self.keys.of(self.cell.id))?
+                else {
+                    bail!("segment {} framed file tail unreadable", Short(number));
+                };
+                crate::segments::segment_footer(&raw_footer)?
+                    .ok_or_else(|| anyhow!("segment {} has no footer", Short(number)))?
             }
-            opened
+        };
+        let bucket_format = bucket_layout_format(self.dir.host(), self.bucket_ratchet.as_deref())?;
+        let cell_id = self.cell.id;
+        let mut own = Vec::with_capacity(footer.contents.own.len());
+        for (extent, location) in footer.own() {
+            let path = extent_path(extent);
+            let size = match state.own_files.size(extent) {
+                Some(size) => size,
+                None => state.own_files.file(&*self.dir, extent)?.size(),
+            };
+            let (dir, keys) = (self.dir.clone(), Arc::clone(&self.keys));
+            own.push(crate::uploads::ClosedOwn::new(location.key.to_string(), size, move || {
+                let file = dir.open(&path, true)?;
+                let object = crate::framed::read_object_exact(&file, size)?;
+                crate::uploads::restamp_own_if_older(object, &keys, cell_id, bucket_format)
+            }));
+        }
+        Ok(Closed {
+            number,
+            footer,
+            file,
+            own,
+            restamped,
+            keys: self.keys.clone(),
+            data_len,
+            bucket_format,
+            unchecked_sectors: state.segments.is_unchecked_sectors(segment),
         })
     }
 
-    /// Restores WAL segments in `numbers` to untaken when `upload::Shared::gather` fails before
+    /// Restores the segments `numbers` to untaken when `upload::Shared::gather` fails before
     /// handing them to the bucket writer (board 15015, review 245).
     pub(crate) fn untake_closed(&self, numbers: &[u64]) {
         if !numbers.is_empty() {
@@ -294,31 +178,15 @@ impl<D: Dir> LocalCell<D> {
         }
     }
 
-    /// cladefs: segment `number`, which [`LocalCell::closed`] gave, the first of the write-ahead
-    /// log, is acknowledged in the bucket: the extents sealed in it, and those stored on their own
-    /// its footer names, are read there from now on ([`BucketData`]), and their files leave the
-    /// cell for the host's cache, or go: the extents' own files, and the segment's, once no
-    /// extent's data is in it here (TASK-165.8). The frees of its commits are the bucket's to keep.
-    /// The log's start, its last commit from now on, is durable first, so that the cell opened
-    /// again puts what is left of the log after the cell (TASK-165.9).
-    ///
-    /// cladefs: once its framing ended, its framed file durable, which its upload waited for no
-    /// more, but for its framed file written (TASK-384): its upload and the syncs making it
-    /// durable here go on at once, the bucket's round trip mostly the longer; and once it is
-    /// acknowledged, its files leave as before, its framed file named its own, into the host's
-    /// cache, where reads of its extents in the bucket find it, and its raw file and log go.
+    /// cladefs: segment `number`, which [`LocalCell::closed`] gave, the first not acknowledged, is
+    /// acknowledged in the bucket: the extents sealed in it, and those stored on their own its
+    /// footer names, are read there from now on ([`BucketData`]), and their files leave the cell
+    /// for the host's cache, or go: the extents' own files, and the segment's, once no extent's data
+    /// is in it here (TASK-165.8). The frees of its commits are the bucket's to keep.
     pub async fn acknowledged(&self, number: u64) -> Result<(), Error> {
-        self.acknowledged_batch(&[number]).await
-    }
-
-    /// Acknowledges a contiguous prefix `numbers` of the write-ahead log with a single durable
-    /// WAL start-file update instead of one `fsync` per segment.
-    pub async fn acknowledged_batch(&self, numbers: &[u64]) -> Result<(), Error> {
-        let Some(&last) = numbers.last() else {
-            return Ok(());
-        };
-        self.wait_framed_through(last).await?;
-        self.finish_acknowledged_batch(numbers).await
+        self.wait_framed_through(number).await?;
+        let spec = AckSpec::Single { number, shifted: None, reencoded: None };
+        self.finish_acknowledged_specs(&[&spec], &[number]).await
     }
 
     /// Non-blocking acknowledgement for a batch of [`AckSpec`]s (supporting verbatim, shifted, and
@@ -374,7 +242,7 @@ impl<D: Dir> LocalCell<D> {
                         ready_specs -= 1;
                     }
                 }
-                let worker_running = state.framing.running || state.framing.syncing;
+                let worker_running = state.framing.running;
                 let overdue = self.framings_overdue(&state);
                 if ready_specs == 0 && (!worker_running || overdue.is_some()) {
                     let last =
@@ -395,165 +263,99 @@ impl<D: Dir> LocalCell<D> {
         Ok((ready_specs, worker_running))
     }
 
+    /// What `specs` say of the segments `numbers`, the first not acknowledged, all framed, is so.
     async fn finish_acknowledged_specs(
         &self,
         specs: &[&AckSpec],
         numbers: &[u64],
     ) -> Result<(), Error> {
         let leaving = host_fs::blocking_async(|| {
-            let mut start = self.start.with(Mutex::lock);
-            let after = {
-                let state = self.state()?;
-                match state.wal.start_after(numbers) {
-                    Some(after) => after,
-                    None => bail!(
-                        "segment {} is not the next of the write-ahead log",
-                        Short(numbers[0])
-                    ),
-                }
-            };
-            let span = trace::Span::start("wal.start");
-            span.run(|| start.write(&*self.dir, after).context("recording an acknowledgement"))?;
-            let (leaving, raw, clear_punch) =
-                {
-                    let mut state = self.state()?;
-                    let state = &mut *state;
-                    let mut leaving = Vec::new();
-                    for spec in specs {
-                        match spec {
-                            AckSpec::Continued => {}
-                            AckSpec::Single { number, shifted, reencoded } => {
-                                if let Some((seg, epoch)) = *shifted {
-                                    state.wal.set_shifted(*number, seg, epoch);
-                                }
-                                let whole =
-                                    state.wal.acknowledge(*number).expect("the first, as found");
-                                for queued in &whole {
-                                    state.release_kept(queued.last_commit);
-                                }
-                                for queued in whole {
-                                    let key = layout::segment(
-                                        self.cell,
-                                        queued.bucket_segment,
-                                        queued.bucket_epoch,
-                                    );
-                                    let own = queued.own_locations(self.cell);
-                                    let segment =
-                                        SegmentId { cell: self.cell.id, number: queued.number };
-                                    let was_reencoded = reencoded.as_ref().is_some_and(|flag| {
-                                        flag.load(std::sync::atomic::Ordering::Acquire)
-                                    });
-                                    let at = (key.as_str(), !queued.restamped && !was_reencoded);
-                                    leaving.extend(state.acknowledge(
-                                        segment,
-                                        at,
-                                        &own,
-                                        queued.data_len(),
-                                    ));
-                                }
-                            }
-                            AckSpec::Coalesced { numbers, overrides, own, elided_own, sizes } => {
-                                let mut seg_ids = Vec::with_capacity(numbers.len());
-                                for &number in numbers {
-                                    let whole =
-                                        state.wal.acknowledge(number).expect("the first, as found");
-                                    for queued in whole {
-                                        state.release_kept(queued.last_commit);
-                                        seg_ids.push(SegmentId {
-                                            cell: self.cell.id,
-                                            number: queued.number,
-                                        });
-                                    }
-                                }
-                                leaving.extend(state.acknowledge_repacked(
-                                    &seg_ids, overrides, own, elided_own, sizes,
-                                ));
-                            }
-                        }
-                    }
-                    state.trim_kept(state.epoch);
-                    let reaped = state.segments.reap().into_iter();
-                    leaving.extend(reaped.map(|(number, key)| (segment_path(number), key)));
-                    let raw = state.segments.raw(self.durability.with(Mutex::lock).local());
-                    let clear_punch = self.acknowledge_punch(state, numbers, after);
-                    (leaving, raw, clear_punch)
-                };
-            if clear_punch {
-                self.remove_punch_tail();
+            let mut state = self.state()?;
+            let state = &mut *state;
+            ensure!(
+                state.wal.begins_with(numbers),
+                "segment {} is not the next to be acknowledged",
+                Short(numbers[0])
+            );
+            let mut leaving = Vec::new();
+            for spec in specs {
+                leaving.extend(self.acknowledge_spec(state, spec));
             }
-            self.remove_raw(raw);
-            Ok::<_, Error>(leaving)
+            state.trim_kept(state.epoch);
+            // Those no extent's data is in here any more leave now.
+            let reaped = state.segments.reap().into_iter();
+            leaving.extend(reaped.map(|(number, key)| (segment_path(number), key)));
+            let after = state.wal.start();
+            self.acknowledge_punch(state, numbers, after);
+            // Nor does the backup peer need what the bucket has.
+            state.need_no_record(after.map_or(0, epoch_of));
+            let retired = state.segments.retire(state.recorded());
+            self.tidy_behind(state);
+            Ok::<_, Error>((leaving, retired))
         })
-        .await?;
-        leave_async(&*self.dir, self.cache.as_deref(), leaving).await;
-        self.let_logs_go(&mut *self.flushing.lock().await);
+        .await;
+        let (leaving, retired) = leaving?;
+        host_fs::blocking_async(|| framer::remove_raw(&*self.dir, retired)).await;
+        let left = leave_async(&*self.dir, self.cache.as_deref(), leaving).await;
+        if !left.is_empty() {
+            self.lock().unreferenced.extend(left);
+        }
         Ok(())
     }
 
-    /// Writes and syncs the WAL start file for `numbers` (whose framings are already durable) and
-    /// releases their raw files, logs, and acknowledged segments into the cache.
-    async fn finish_acknowledged_batch(&self, numbers: &[u64]) -> Result<(), Error> {
-        // cladefs: writes and syncs the WAL start once for the batch, removes raw files and logs,
-        // and moves acknowledged segments to the part cache off the bucket runtime's workers
-        // (board 10824).
-        let leaving = host_fs::blocking_async(|| {
-            let mut start = self.start.with(Mutex::lock);
-            let after = {
-                let state = self.state()?;
-                match state.wal.start_after(numbers) {
-                    Some(after) => after,
-                    None => bail!(
-                        "segment {} is not the next of the write-ahead log",
-                        Short(numbers[0])
-                    ),
-                }
-            };
-            // cladefs: failing, it leaves the record before it whole, which the cell goes on with:
-            // the uploader tries again (TASK-539.12). Before, a full disk failed the cell here.
-            // cladefs: in a span of its own, as a commit's upload waits for it (board 16616).
-            let span = trace::Span::start("wal.start");
-            span.run(|| start.write(&*self.dir, after).context("recording an acknowledgement"))?;
-            let (leaving, raw, clear_punch) = {
-                let mut state = self.state()?;
-                let state = &mut *state;
-                let mut leaving = Vec::new();
-                for &number in numbers {
-                    // cladefs: those whose acknowledgements are whole, of a commit spanning
-                    // segments all once its last is acknowledged (`Queue::acknowledge`, TASK-338).
-                    let whole = state.wal.acknowledge(number).expect("the first, as found");
-                    for queued in &whole {
-                        state.release_kept(queued.last_commit);
-                    }
-                    for queued in whole {
-                        let key =
-                            layout::segment(self.cell, queued.bucket_segment, queued.bucket_epoch);
-                        let own = queued.own_locations(self.cell);
-                        let segment = SegmentId { cell: self.cell.id, number: queued.number };
-                        let at = (key.as_str(), !queued.restamped);
-                        leaving.extend(state.acknowledge(segment, at, &own, queued.data_len()));
-                    }
-                }
-                state.trim_kept(state.epoch);
-                // Those no extent's data is in here any more leave now.
-                let reaped = state.segments.reap().into_iter();
-                leaving.extend(reaped.map(|(number, key)| (segment_path(number), key)));
-                // cladefs: and the raw files and logs of the segments framed whose commits are
-                // durable, as those acknowledged are, which no flush may come to remove
-                // (TASK-165.9).
-                let raw = state.segments.raw(self.durability.with(Mutex::lock).local());
-                let clear_punch = self.acknowledge_punch(state, numbers, after);
-                (leaving, raw, clear_punch)
-            };
-            if clear_punch {
-                self.remove_punch_tail();
+    /// The segments of `spec` are acknowledged in the bucket, where it says. Returns the files that
+    /// leave the cell, by their paths, with their keys in the bucket, if for the host's cache.
+    fn acknowledge_spec(
+        &self,
+        state: &mut State<D::File>,
+        spec: &AckSpec,
+    ) -> Vec<(String, Option<String>)> {
+        let mut leaving = Vec::new();
+        // cladefs: those whose acknowledgements are whole, of a commit spanning segments all once
+        // its last is acknowledged (`Queue::acknowledge`, TASK-338).
+        let mut whole = |state: &mut State<D::File>, number| {
+            let whole = state.wal.acknowledge(number).expect("the first, as found");
+            for queued in &whole {
+                state.release_kept(queued.last_commit);
             }
-            self.remove_raw(raw);
-            Ok::<_, Error>(leaving)
-        })
-        .await?;
-        leave_async(&*self.dir, self.cache.as_deref(), leaving).await;
-        // cladefs: the logs that went let go of at once, as no flush may follow (board 14305).
-        self.let_logs_go(&mut *self.flushing.lock().await);
-        Ok(())
+            whole
+        };
+        match spec {
+            AckSpec::Continued => {}
+            AckSpec::Single { number, shifted, reencoded } => {
+                if let Some((seg, epoch)) = *shifted {
+                    state.wal.set_shifted(*number, seg, epoch);
+                }
+                let reencoded = (reencoded.as_ref())
+                    .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
+                for queued in whole(state, *number) {
+                    let key =
+                        layout::segment(self.cell, queued.bucket_segment, queued.bucket_epoch);
+                    let own = queued.own_locations(self.cell);
+                    let segment = SegmentId { cell: self.cell.id, number: queued.number };
+                    let at = (key.as_str(), !queued.restamped && !reencoded);
+                    leaving.extend(state.acknowledge(segment, at, &own, queued.data_len()));
+                }
+            }
+            AckSpec::Coalesced { numbers, overrides, own, elided_own, sizes } => {
+                let segments: Vec<SegmentId> = (numbers.iter())
+                    .flat_map(|&number| whole(state, number))
+                    .map(|queued| SegmentId { cell: self.cell.id, number: queued.number })
+                    .collect();
+                leaving.extend(
+                    state.acknowledge_repacked(&segments, overrides, own, elided_own, sizes),
+                );
+            }
+        }
+        leaving
     }
+}
+
+/// A segment that the uploader took ([`LocalCell::take_closed_or_pending`]).
+struct Taken {
+    number: u64,
+    /// If in memory still.
+    footer: Option<Footer>,
+    restamped: bool,
+    data_len: u64,
 }
