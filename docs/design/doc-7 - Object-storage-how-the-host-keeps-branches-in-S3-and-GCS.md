@@ -280,17 +280,16 @@ The host refuses a bucket that fails.
 
 Each commit goes through:
 
-1. **Ordered:** the commit completes, in order, in the cell's memory and log.
+1. **Ordered:** the commit completes, in order, in the daemon's memory.
 2. **Wal**, where asked for: a backup peer has it too ([peer WAL](peer-wal.md)).
-3. **Local:** the host's disk has it, across a loss of power.
-4. **Uploaded:** its segment is closed, framed and in the bucket, its own extents before it.
-5. **Acknowledged:** the GET of the head after that found the writer's taking still.
+3. **Uploaded:** its segment is closed, framed and in the bucket, its own extents before it.
+4. **Acknowledged:** the GET of the head after that found the writer's taking still.
    Whoever waits for the commit's upload is answered, the write-ahead log lets go of the segment, and its file moves into the host's part cache.
 
-Three invariants: what is uploaded is local already; the acknowledged segments are a prefix of the cell's, with no gap; an object is uploaded before anything that names it.
+Two invariants: the acknowledged segments are a prefix of the cell's, with no gap; an object is uploaded before anything that names it.
 
 At most 32 segments of a cell upload at once, and the host makes at most 64 requests at once.
-A local commit waits for the upload interval at most (1 s) before its segment closes.
+A commit waits for the upload interval at most (1 s) before its segment closes.
 When nobody waits for an acknowledgement, those of 1.5 s are made with one GET.
 
 **The lag bound.**
@@ -304,16 +303,10 @@ A request that fails is retried for as long as it fails, 50 ms apart at first, t
 What no retry can change is not retried: credentials refused, a request the bucket calls malformed, a storage version this build does not write.
 Each kind's failures are logged with the bucket's own error as they start, every 30 s and as they end, so that a bucket failing for good says why commits wait.
 
-**Recovery on the same host.**
-Opening a cell takes its head, recovers it from the bucket, and puts the write-ahead log after its end, by commits:
-
-- the cell's last commit is one of the log's: the segments up to it had landed, and the rest go on after it;
-- it is the commit the log starts from: all of the log goes on after it;
-- it is neither: another writer's commits moved the cell on.
-  The cell refuses to open (`ESTALE`) until `cladefsctl take` drops the log, and the commits in it, which were never acknowledged, are lost.
-
-The segments that go on are stamped with the new epoch and new numbers in memory as they upload; their files stay as they were.
-Opening on another host is the same with no log.
+**Opening.**
+Opening a cell takes its head and recovers it from the bucket, and from the [backup peer](peer-wal.md) that the head names, if it names one.
+Nothing is read from the host's disk, whatever an earlier daemon left there: a cell that the bucket lacks commits of stays open in its daemon's memory, and goes on uploading them, until the bucket has them all.
+A writer that another took the cell from commits no more (`EROFS`), and its commits that were never acknowledged are lost.
 
 **Relocation.**
 Compaction is a writer's, never the collector's.

@@ -27,7 +27,7 @@ Paths below are relative to the repository root.
    [BlockDevice](../crates/block_device/src/block_device.rs) maps logical blocks to extents and commits a new root on flush.
    [OpenCellDevice](../crates/cladefs_fs/src/storage/device.rs) connects it to [OpenCell](../crates/cladefs_core/src/open_cell.rs).
    Its [DAX mappings](../crates/cladefs_core/src/open_cell/window.rs), [forks](../crates/cladefs_core/src/open_cell/forks.rs) and [versions](../crates/cladefs_core/src/open_cell/versions.rs) each have their own module.
-   For WAL policy, follow [`commit_ordered`](../crates/local_cell/src/cell/commit.rs) through [flush](../crates/local_cell/src/cell/flush.rs) and the [uploader](../crates/local_cell/src/upload.rs), including [gathering closed segments](../crates/local_cell/src/upload/gather.rs).
+   For WAL policy, follow [`commit`](../crates/local_cell/src/cell/commit.rs) through [what a backup peer is sent of it](../crates/local_cell/src/cell/capture.rs) to the [uploader](../crates/local_cell/src/upload.rs), including [gathering closed segments](../crates/local_cell/src/upload/gather.rs).
    The separate upload barrier is `SyncCell` in [cells/wal.rs](../crates/cladefsd/src/cells/wal.rs) (`sync`, `uploaded_and_detach`).
 
 The guest runs Linux ext4.

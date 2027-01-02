@@ -4,13 +4,13 @@
 
 //! cladefs's own: frozen formats and storage-version ratchets (doc-28, board 10033).
 //!
-//! A family is the formats one writer writes together: a bucket's objects, a cell directory's
-//! files, an ephemeral host's. It has one version number, which every object of it says; a type
+//! A family is the formats one writer writes together: a bucket's objects, a block
+//! device's, an ephemeral host's. It has one version number, which every object of it says; a type
 //! unchanged between two versions decodes alike in both. A family declares itself once, as a
 //! [`Format`], with literals, so that `scripts/format-freeze.py` can read the declaration:
 //!
 //! ```
-//! pub const FORMAT: formats::Format = formats::Format::new("cell directory", 22, 22);
+//! pub const FORMAT: formats::Format = formats::Format::new("block device", 3, 3);
 //! ```
 //!
 //! Once its golden corpus is under `formats/` at the repo's root ([`golden`]), the family is

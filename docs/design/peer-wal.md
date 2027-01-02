@@ -54,15 +54,15 @@ See [operating.md](../operating.md#permanent-double-node-loss-declare-wal-lost).
 1. On its first durable commit, writer `W` picks a healthy peer `B1` of those `SetScopedPeers` named (preferring another `zone` when configured), opens a bidirectional gRPC stream (`PeerWalStream`), and CASes `<C>head.wal_peer = Some((E, B1, I1))` **before** acknowledging any commit relying on `B1` (`cas_before_ack`).
    With no peer to be had, commits wait for S3.
    On the stream's opening message (`PeerWalOpen`, for the cell and `E`), `B1` refuses if it is draining, if `E < promised_epoch[cell]`, or if an un-dropped replica of another epoch exists for `cell`, and raises `promised_epoch[cell] = max(..., E)` (`open_checks_epoch`) so a zombie writer from an older epoch can never overwrite or clobber a newer epoch's replica log.
-2. On guest `fsync`, `W` writes the commit to its cell directory without `fdatasync` and sends the encrypted `LogRecord` on `B1`'s stream.
+2. On guest `fsync`, `W` commits to the cell, in its memory and the cell's files, syncing nothing, and sends the encrypted `LogRecord` on `B1`'s stream.
    A record past the size a peer takes waits for S3 instead.
 3. `B1` verifies `self.incarnation == I1` (`check_incarnation`) and `E >= promised_epoch[cell]` (`enforce_promise`), writes via `O_DIRECT` (no `fdatasync`), and replies `Ack(commit)`.
 4. `W` replies to the guest as soon as `B1` ACKs `commit` **or** S3 `Uploaded` acknowledges `commit`.
-   A request other than a guest's that commits, a resize or a guest's version, is answered on the same condition (`OpenCell::make_wal_or_local`): `W`'s own disk is one failure domain.
+   A request other than a guest's that commits, a resize or a guest's version, is answered on the same condition (`OpenCell::reach_level`): what `W` has goes with `W`'s daemon.
 5. Background uploads continue.
    As S3 acknowledges segments, `W` sends `Trim(seg)` on the stream so `B1` unlinks them.
    A `Trim` the stream has no room for is sent later, before the next record that needs what it frees.
-6. `B1`'s ACK says that `B1` has `commit`, not the log before it, some of which `W` may never have sent: a commit `W` recovered from its own disk, or one whose `fsync` gave up waiting.
+6. `B1`'s ACK says that `B1` has `commit`, not the log before it, some of which `W` may never have sent: a commit whose `fsync` gave up waiting, or one that came with the cell from another host.
    A taker reads on from where S3's log ends, and refuses a gap.
    So `W` sends a record to a peer only if it follows the last record that peer has, or starts a segment once S3 has the log before it (`ack_only_joined`; during a handoff, S3 will have `need_cold` by the CAS that names `B2`).
    Any other record waits for S3, whose upload `W` urges, and the next segment goes to the peer again.
@@ -128,11 +128,11 @@ For the cells still open then, `W` closes them, uploads the remaining tail to S3
    Until it has them all, the cell is nobody's: no reader, no writer and no uploader has it.
    `T` validates every record's MAC under the cell's keys as it comes, and that each extent stored on its own is the one the record names, whole; passes over the commits S3 has; and refuses a gap, between S3's log and `B1`'s or within `B1`'s, and a commit of another writer's than `W`.
    Neither host holds more than a few records in memory, however far S3 is behind: what a commit wrote goes to the cell's files, as any commit's does.
-   - None of it waits for `T`'s disk: `B1` keeps its replica until S3 has all of it, and `T`'s flushes meanwhile sync nothing.
+   - None of it waits for `T`'s disk to keep anything: `B1` keeps its replica until S3 has all of it.
    - A commit that `B1` has only a part of was answered to nobody, and `T` drops it.
      What its parts left open in the cell goes with an empty commit, `T`'s own first.
    - A takeover that fails, or is dropped, closes the cell and removes what it wrote, and what a crash leaves goes before the next one opens the cell: `T`, or another host, takes it from the start.
-   - A log of the cell that `T` has already goes too, unless it is known to be whole (below): what the cell has past S3's end, `B1` alone says.
+   - Files of the cell that `T`'s disk has from before go too: what the cell has past S3's end, `B1` alone says.
    - `B1` counts a segment's file on its disk until nobody reads it, so that one dropped or trimmed while a slow `T` reads it doesn't make room that isn't there.
    - A record that doesn't come for 30 s ends the takeover, which is refused as for a `B1` that is away; the takeover as a whole has no deadline.
 6. `T` **uploads the recovered tail to S3** in epoch `E+1` (`upload_before_clear`).

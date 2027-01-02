@@ -356,7 +356,7 @@ Both are multiples of `block_size`, and the end is within `max_extent`.
 - An extent's length is the end of its furthest write.
   Blocks within it that were never written read as zeros.
 - The data is in the cell, and visible to reads and mappings, when the request completes.
-  It is local, or uploaded, with the commit after it (see Ordering and durability).
+  It is committed with the commit after it (see Ordering and durability).
 - With `WRITE_BARRIER` (bit 0), the write follows a barrier, as if a `COMMIT` were submitted just before it.
 - With `WRITE_COMMIT` (bit 1, which needs `F_WRITE_COMMIT`), a barrier follows the write, as if a `COMMIT` were submitted once it completes, uploaded with `WRITE_UPLOADED` (bit 2), as with `COMMIT_UPLOADED`; the request completes once that commit does.
   It seals the extent written too: a journal write that ends a sync is one round trip rather than two.
@@ -445,7 +445,7 @@ It seals every extent written before it, and changes nothing in any window.
 - **Without `COMMIT_UPLOADED`,** the commit completes once ordered: its order is fixed.
   It waits for no level past that, unless the cell's fsync level does ([What a flush guarantees](../architecture.md#what-a-flush-guarantees)): a flush keeps its ordering, but a crash may lose a suffix.
   It waits for uploads only while the cell is further behind the bucket than its configured lag.
-- **With `COMMIT_UPLOADED`** (bit 0), it completes once everything before it is uploaded, its segments acknowledged by the bucket; local, if the cell has no bucket.
+- **With `COMMIT_UPLOADED`** (bit 0), it completes once everything before it is uploaded, its segments acknowledged by the bucket; ordered, if the cell has no bucket.
   A device whose `cache_type` is `Unsafe` answers these once ordered too.
 
 ### `ROOT`
@@ -529,8 +529,8 @@ If the daemon goes, by a crash, a kill or running out of memory, each VM sees it
 - **The VM stops.**
   The VMM is told as the connection closes, and stops the VM, with an exit status of its own (cladefs's Firecracker: 158, `CladefsdLost`, or 160, `MemoryBackendLost`), rather than let the guest go on with a disk whose every request fails.
   Its host's VM manager sees the VMM exit, and why.
-- **What the guest committed** is what the daemon made local: everything before some barrier (see Ordering and durability), as after any crash.
-  A cell whose daemon went is opened again by the next daemon, or another process, as of its last local commit; in the bucket it is as of its last upload.
+- **What the guest committed** is there as of its last upload, or, of a Wal cell, as of its last commit that reached its backup peer: everything before some barrier (see Ordering and durability), as after any crash.
+  The next daemon, on this host or another, opens the cell so, and nothing from the old one's disk.
 - **Nothing reconnects.**
   A device does not connect to a daemon started again: its window's mappings, its private pages, the extents it had open and its requests in flight are not recovered.
   The VM is started again, from its cell or a snapshot, by its manager.
