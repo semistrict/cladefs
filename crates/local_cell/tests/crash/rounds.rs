@@ -489,8 +489,8 @@ pub async fn closing(round: u64, dir: MemDir, kept: Kept) -> Closed {
     let mut elsewhere = false;
     for life in ["its first closing", "its second", "its third"] {
         let before = cell.last_commit().unwrap();
-        let mut epochs = vec![model];
-        workload(&mut rng, &cell, &mut epochs, epochs[0].clone()).await;
+        let mut epochs = vec![model.clone()];
+        workload(&mut rng, &cell, &mut epochs, model).await;
         let failed = dir.has_failed();
         elsewhere |= dir.failed_elsewhere();
         dir.fail_after(None);
@@ -537,8 +537,8 @@ pub async fn versioning(round: u64) {
     let mut expected: Vec<(u64, NewVersion)> = Vec::new();
     for life in 0..LIVES {
         let before = cell.last_commit().unwrap();
-        let mut epochs = vec![model];
-        let made = workload_versioning(&mut rng, &cell, &mut epochs, epochs[0].clone()).await;
+        let mut epochs = vec![model.clone()];
+        let made = workload_versioning(&mut rng, &cell, &mut epochs, model).await;
         for made in &made {
             let commit = before + made.epoch as u64;
             assert_eq!(made.commit, Some(commit), "round {round}, life {life}: {made:?}'s commit");

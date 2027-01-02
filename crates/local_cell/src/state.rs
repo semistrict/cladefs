@@ -124,8 +124,8 @@ pub(crate) struct State<F> {
     pub replay: Replay,
 }
 
-/// cladefs: a cell as the one replay of its segments' footers has it, the bucket's and its
-/// write-ahead log's from its cell's opening on, its extents by their lengths: which the state,
+/// cladefs: a cell as the one replay of its segments' footers has it, the bucket's and
+/// those it closed since from its cell's opening on, its extents by their lengths: which the state,
 /// as of each commit that closes a segment, must hold, the audit asserts (TASK-165.9's AC #5).
 #[cfg(any(test, feature = "audit"))]
 pub(crate) type Replay = bucket_cell::State<Lengths>;
@@ -602,14 +602,14 @@ impl<F: File> State<F> {
 /// cladefs: where a cell is in its life, one value (TASK-160.19): open; closed
 /// ([`LocalCell::close`](crate::LocalCell::close)), when it reads what it holds, and changes
 /// nothing; or failed, its state ahead of its files, when it does nothing more, saying why: the
-/// first failure's error (TASK-165.9: a framing's failure, which no flush waits for, failed a later
+/// first failure's error (TASK-165.9: a framing's failure, which no commit waits for, fails a later
 /// call), and whether it was closed too, as a failed cell is closed all the same.
 #[derive(Default)]
 pub(crate) enum Standing {
     #[default]
     Open,
-    /// `LocalCell::close` has fenced new mutations and rotations while draining pending flushes
-    /// and framings before transitioning to `Closed` (review 255 #1384).
+    /// `LocalCell::close` has fenced new mutations and rotations while draining pending framings
+    /// before transitioning to `Closed` (review 255 #1384).
     Closing,
     Closed,
     Failed {
@@ -628,7 +628,7 @@ impl Standing {
     }
 
     /// Marks the cell as closing so no new commits, writes, or segment rotations can be admitted
-    /// while `close()` flushes and drains pending work (review 255 #1384).
+    /// while `close()` drains pending work (review 255 #1384).
     pub fn begin_closing(&mut self) {
         if matches!(self, Standing::Open) {
             *self = Standing::Closing;
@@ -1660,8 +1660,8 @@ impl<F> Uncommitted<F> {
     /// cladefs: the bytes writes since the last commit wasted: what the open extents' writes wrote
     /// over, what in-flight overlays reserved, and what those freed, and writes dropped, let go of
     /// (TASK-79.2, review 394 #2394). The next commit takes them back: as dead space, which leaves
-    /// with the segments once acknowledged in the bucket (TASK-165.8); and of raw files, which its
-    /// flush removes.
+    /// with the segments once acknowledged in the bucket (TASK-165.8); and of raw files, which
+    /// it removes.
     pub fn wasted(&self) -> u64 {
         self.overwritten + self.let_go + self.in_flight_wasted
     }
@@ -1669,7 +1669,7 @@ impl<F> Uncommitted<F> {
     /// `extent`, freed, is open no more: where its data went and any `Packing::Own` overlay
     /// segment pieces, if it was open. cladefs: what its writes wrote over is let go of with the
     /// rest of what they wrote, which its free lets go of; and its raw file, if it has one, which
-    /// the next commit's flush removes.
+    /// the next commit removes.
     pub fn remove(&mut self, extent: ExtentId) -> Option<(Packing<F>, Vec<crate::layout::Piece>)> {
         let open = self.open.remove(&extent)?;
         self.overwritten -= open.overwritten;

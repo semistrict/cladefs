@@ -244,7 +244,7 @@ fn blocking_on_the_bucket_runtime_fails_in_the_simulation() {
 
 /// An unaligned direct write whose trailing `set_len` fails transiently leaves `i_size` padded to a
 /// 4 KiB block boundary on disk: `size()` must keep reporting the true logical length, and the next
-/// retry (`write_at`, aligned `write_at`, `aio::write_at`, or `sync`) must finish truncating the
+/// retry (`write_at`, aligned `write_at`, or `aio::write_at`) must finish truncating the
 /// padding instead of preserving it forever.
 #[test]
 fn a_failed_direct_set_len_retries_truncation_and_hides_padding() {
@@ -299,17 +299,7 @@ fn a_failed_direct_set_len_retries_truncation_and_hides_padding() {
                 assert_eq!(got, payload_for_node);
             });
 
-            // 2. Direct DiskFile::sync() without another write still flushes pending truncation.
-            let f2 = trigger_set_len_failure("sync");
-            host_fs::may_block(|| {
-                assert_eq!(f2.host_file().metadata().unwrap().len(), PADDED);
-                assert_eq!(f2.size().unwrap(), LOGICAL as u64);
-                f2.under().under().sync().unwrap();
-                assert_eq!(f2.host_file().metadata().unwrap().len(), LOGICAL as u64);
-                assert_eq!(f2.size().unwrap(), LOGICAL as u64);
-            });
-
-            // 3. A subsequent block-aligned direct write below the logical end still trims PADDED.
+            // 2. A subsequent block-aligned direct write below the logical end still trims PADDED.
             let f3 = trigger_set_len_failure("aligned");
             host_fs::may_block(|| {
                 assert_eq!(f3.host_file().metadata().unwrap().len(), PADDED);
@@ -318,9 +308,9 @@ fn a_failed_direct_set_len_retries_truncation_and_hides_padding() {
                 assert_eq!(f3.size().unwrap(), LOGICAL as u64);
             });
 
-            // 3b. A block-aligned direct write reaching/extending past pending EOF clears
-            // pending_len immediately without calling metadata(), so a later sync() preserves
-            // the newly written bytes instead of truncating back to LOGICAL.
+            // 2b. A block-aligned direct write reaching/extending past pending EOF clears
+            // pending_len immediately without calling metadata(): the newly written bytes stay,
+            // never truncated back to LOGICAL.
             let f3_ext = trigger_set_len_failure("aligned-extend");
             let tail_block = vec![0xABu8; 4096];
             host_fs::may_block(|| {
@@ -343,14 +333,13 @@ fn a_failed_direct_set_len_retries_truncation_and_hides_padding() {
             );
             host_fs::may_block(|| {
                 assert_eq!(f3_ext.size().unwrap(), PADDED);
-                f3_ext.under().under().sync().unwrap();
                 assert_eq!(f3_ext.host_file().metadata().unwrap().len(), PADDED);
                 let mut got = vec![0u8; 4096];
                 f3_ext.under().under().read_at(&mut got, 16_384).unwrap();
                 assert_eq!(got, tail_block);
             });
 
-            // 4. Async `direct::aio::write_at` mirrors the same pending truncation retry.
+            // 3. Async `direct::aio::write_at` mirrors the same pending truncation retry.
             let mut aio_hit = false;
             for attempt in 0..200 {
                 let path = dir_path.join(format!("aio-{attempt}"));

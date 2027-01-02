@@ -384,7 +384,7 @@ impl Stopped {
 }
 
 /// A cell's uploader (see the module's docs). Dropping it closes the cell's open segment, if its
-/// cell is open still, uploads what the cell made durable, then stops.
+/// cell is open still, uploads what the cell committed, then stops.
 pub struct Uploader<D: Dir> {
     shared: Arc<Shared<D>>,
     /// The bucket the cell is kept in.
@@ -1185,7 +1185,7 @@ impl<D: Dir> Uploader<D> {
             .or_else(|| self.shared.writer().and_then(|w| w.wal_peer()))
     }
 
-    /// Makes all local commits up through `through` durable via the distributed Peer WAL
+    /// Makes all commits up through `through` durable via the distributed Peer WAL
     /// (or cold object storage if no backup peer is attached) before returning.
     ///
     /// Boxed so awaiting durability from `OpenCell::commit_*` keeps `cladefsd::server`'s request
@@ -1240,7 +1240,7 @@ impl<D: Dir> Uploader<D> {
 
 impl<D: Dir> Uploader<D> {
     /// cladefs: stops it, as dropping it does, and returns once it stopped: its cell's open segment
-    /// closed, if its cell is open still, what the cell made durable uploaded, and nothing of it
+    /// closed, if its cell is open still, what the cell committed uploaded, and nothing of it
     /// holding the cell open, which may be opened again at once (TASK-685.3). Holds no thread
     /// while it waits, as the daemon closes its cells: dropping it, unclosed, blocks, unless its
     /// task stopped already.
@@ -1669,7 +1669,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         self.writer.lock().unwrap().clone()
     }
 
-    /// Has the uploader stop: once it uploaded what its cell made durable, its open segment's
+    /// Has the uploader stop: once it uploaded what its cell committed, its open segment's
     /// commits too, unless cut short ([`Uploader::cut_short`]).
     pub(crate) fn stop(&self) {
         self.progress().stop = true;
@@ -2520,7 +2520,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let uncheckpointed = acknowledged_segments.saturating_sub(checkpointed);
         let checkpointing = self.close_checkpoint_due(writer, uncheckpointed, freed);
 
-        // Clean shutdown: all durable local commits are now cold-acknowledged, so
+        // Clean shutdown: all commits are now cold-acknowledged, so
         // clear `Record::wal_peer = None` via CAS (and `open_host = None` if no close
         // checkpoint follows) and drop the backup peer before running the optional close
         // checkpoint. Otherwise a slow close checkpoint holds the backup peer's NVMe
@@ -3153,7 +3153,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         }
 
         assert!(self.cell.set(open_cell).is_ok(), "an uploader opens its cell once");
-        // Always register segment-written/durable notifications (not only when `upload_closed` is
+        // Always register segment-written notifications (not only when `upload_closed` is
         // true) so `waiting_for_framing` wakes reliably when an
         // urgent/interval/shutdown close rotates a segment (review 255 #1388/#1391).
         self.cell().wake_on_segment_written(self.segment_ready.clone());
@@ -3471,7 +3471,7 @@ struct Gathered {
     /// cladefs: the newest segment taken that freed extents, by its number in the cell, which
     /// `cladefs-gc` reclaims once a checkpoint covers it (hotbed question 535, board 13938).
     freed: Option<u64>,
-    /// Whether an untaken durable WAL segment is still being framed in the background and will
+    /// Whether an untaken segment is still being framed in the background and will
     /// notify `segment_ready` when its framed file is ready (or fails) (review 250 #1343).
     waiting_for_framing: bool,
     /// Whether caller-thread framing deferred a transient error with no background framer running

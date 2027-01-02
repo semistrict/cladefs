@@ -582,8 +582,8 @@ fn mount(_: &Arc<Daemon>, mountpoint: &Path) -> Result<(), Errno> {
 }
 
 /// Stops `daemon`'s FUSE mount, as its drain does (see the module docs): every request but a
-/// release fails from now on; each image open, once its requests under way are done, is committed,
-/// made local, and let go of, its cell closing; and the mount is detached, lazily if something has
+/// release fails from now on; each image open, once its requests under way are done, is committed
+/// and let go of, its cell closing; and the mount is detached, lazily if something has
 /// it open still. How many images failed to commit.
 pub(crate) async fn stop(daemon: &Arc<Daemon>) -> usize {
     daemon.fuse.stopped.store(true, Ordering::Release);

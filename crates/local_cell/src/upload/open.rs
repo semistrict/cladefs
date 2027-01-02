@@ -9,8 +9,8 @@ use super::*;
 /// Opens the cell `recovering` recovered, keeping its cell in `bucket` (see the module's
 /// docs): as `holder` of the cell's head, which must differ from every other taking's, with
 /// `cell_options`, its uploader uploading as `options` say, on `runtime`. Returns the cell and
-/// its uploader; or why it can't be opened: its log diverged, its cell deleted, a later
-/// placement's, or out of reach. cladefs: once its uploader, a task, opened it, holding no thread
+/// its uploader; or why it can't be opened: its cell deleted, a later placement's, or out of
+/// reach. cladefs: once its uploader, a task, opened it, holding no thread
 /// meanwhile (TASK-685.3); dropped before, the uploader stops, as the opener is gone.
 pub async fn open<D: Dir>(
     recovering: Recovering<D>,
@@ -351,7 +351,7 @@ pub async fn inspect_cancellable_on<D: Dir>(
 }
 
 /// As [`inspect_cancellable_on`], distinguishing a take still mid-way after the retries
-/// (None) from a stale placement or diverged log. Only the former needs recovery.
+/// (None) from a stale placement. Only the former needs recovery.
 pub async fn inspect_for_read_on<D: Dir>(
     claimed: crate::ClaimedReadOnly<D>,
     host: Option<&crate::Host>,

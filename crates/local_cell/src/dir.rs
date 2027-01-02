@@ -21,29 +21,24 @@ pub trait File: Send + Sync + 'static {
     fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<()>;
 
     /// cladefs: has the host write the `len` bytes at `offset` back to its disk, written through
-    /// its page cache, and waits for them; durable only once synced. A writer of a large file
-    /// writes it back so, a piece at a time, as it writes, that the sync after has little left: a
-    /// sync of a whole framed segment's data at once filled the disk's queue, which the syncs a
-    /// daemon's turn makes its guests' commits durable with waited behind, up to a second under
-    /// pgbench (GCE r728, TASK-165.9). A host that writes back as it pleases does nothing.
+    /// its page cache, and waits for them. A writer of a large file writes it back so, a piece at
+    /// a time, as it writes, that it fills neither the cache nor the disk's queue at once (GCE
+    /// r728, TASK-165.9). A host that writes back as it pleases does nothing.
     fn write_back(&self, _offset: u64, _len: u64) -> io::Result<()> {
         Ok(())
     }
 
     /// cladefs: has the host begin writing the `len` bytes at `offset` back to its disk, written
-    /// through its page cache, waiting for none of it; durable only once synced. A file written
-    /// as a guest writes, as the open segment's raw file is, is written back so behind its writes,
-    /// that the disk writes as they come rather than all at once at the sync after (TASK-221). A
-    /// host that writes back as it pleases does nothing.
+    /// through its page cache, waiting for none of it. A file written as a guest writes, as the
+    /// open segment's raw file is, is written back so behind its writes, that the disk writes as
+    /// they come rather than all at once (TASK-221). A host that writes back as it pleases does
+    /// nothing.
     fn write_behind(&self, _offset: u64, _len: u64) -> io::Result<()> {
         Ok(())
     }
 
     /// The file's size.
     fn size(&self) -> io::Result<u64>;
-
-    /// Makes what was written to the file durable.
-    fn sync(&self) -> io::Result<()>;
 
     /// cladefs: gives the `len` bytes at `offset`, whole blocks, back to the host's disk, keeping
     /// the file's size: they read as zeros from now on (doc-25, TASK-698.2). An ephemeral cell's
@@ -82,9 +77,10 @@ pub struct DirFile {
     pub dir: bool,
 }
 
-/// The directory a cell lives in, with what the cell needs of its file system. Paths are
-/// relative to it: a file's name, or a subdirectory's and a file's, joined by `/`. `""` is the
-/// directory itself.
+/// The directory a cell lives in, with what the cell needs of its file system: space for the data
+/// its memory points to. Nothing in it is synced, as nothing reads it once the process that wrote
+/// it is gone. Paths are relative to it: a file's name, or a subdirectory's and a file's, joined
+/// by `/`. `""` is the directory itself.
 pub trait Dir: Send + Sync + 'static {
     type File: File;
 
@@ -93,8 +89,8 @@ pub trait Dir: Send + Sync + 'static {
     /// keep out of its page cache.
     fn create(&self, path: &str, data: bool) -> io::Result<Self::File>;
 
-    /// cladefs: writes `bytes` as the new file `path`, which holds no extents: plainly, neither at
-    /// once nor synced, for a directory nobody reads before its maker says it is whole.
+    /// cladefs: writes `bytes` as the new file `path`, which holds no extents: plainly, not at
+    /// once, for a directory nobody reads before its maker says it is whole.
     fn write_new(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
         self.create(path, false)?.write_at(bytes, 0)
     }
@@ -105,38 +101,20 @@ pub trait Dir: Send + Sync + 'static {
     /// Removes the file at `path`.
     fn remove(&self, path: &str) -> io::Result<()>;
 
-    /// cladefs: renames the file at `from` to `to`, which is not there, at once: in one directory,
-    /// a crash leaves it at one or the other, as `sync_dir` makes durable (TASK-301); from one
-    /// directory to another, its entry in each is durable once that directory is synced, so that a
-    /// crash may leave it at both, or at neither (TASK-310). By default, unsupported.
+    /// cladefs: renames the file at `from` to `to`, which is not there, at once. By default,
+    /// unsupported.
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         let _ = (from, to);
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
 
     /// cladefs: makes `to`, which is not there, another name of the file at `from`, which keeps its
-    /// own (a hard link): `to`'s entry durable once its directory is synced. What a segment framed
-    /// in place is put among framed ones by, its raw file then its framed file, the raw name going
-    /// once its commits are durable (TASK-310). By default, unsupported: segments are framed in
-    /// copies then.
+    /// own (a hard link): what a segment framed in place is put among framed ones by, its raw name
+    /// going once nothing reads it by that (TASK-310). By default, unsupported: segments are framed
+    /// in copies then.
     fn link(&self, from: &str, to: &str) -> io::Result<()> {
         let _ = (from, to);
         Err(io::Error::from(io::ErrorKind::Unsupported))
-    }
-
-    /// cladefs: writes `bytes` as the file at `path`, whole or not at all: a file written and
-    /// synced beside it, renamed over any there, at once, as [`Dir::rename`] renames, so that a
-    /// crash leaves the one there before or this, never neither, and this once its directory is
-    /// synced (TASK-539.3). Failing, it changed nothing at `path`. What the records beside a cell's
-    /// files are written by, each synced so.
-    fn replace(&self, path: &str, bytes: &[u8]) -> io::Result<()>;
-
-    /// cladefs: temporary sibling path that [`Dir::replace`] creates and renames over `path`, if
-    /// this directory stages replacements through a temporary file (`Some("{path}.new")` for
-    /// [`DiskDir`]; `None` for in-memory directories that replace `path` directly without touching
-    /// `{path}.new`; board 5448, review 469 #2970).
-    fn replace_temp(&self, _path: &str) -> Option<String> {
-        None
     }
 
     /// Creates the directory at `path`.
@@ -151,12 +129,6 @@ pub trait Dir: Send + Sync + 'static {
     fn entries(&self) -> io::Result<Vec<DirFile>> {
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
-
-    /// Makes the directory's entries durable: the files created and removed in it.
-    fn sync_dir(&self, path: &str) -> io::Result<()>;
-
-    /// Makes everything synced durable, past any cache the host's storage keeps.
-    fn barrier(&self) -> io::Result<()>;
 
     /// Takes the directory, held while its cell is open, or opened or deleted, counted in the
     /// process. cladefs: no other process takes a cell's directory: one extent daemon owns a
@@ -173,8 +145,8 @@ pub trait Dir: Send + Sync + 'static {
     /// cladefs: claims the directory's cell for one cell open in this process: what refuses a
     /// second opening of it, or its deletion while open, at once, rather than wait for itself
     /// (TASK-165.7). One claimed by a cell closing it waits for, a while: a cell let go of in
-    /// this process closes on whatever thread drops it last, its last commits made durable, which
-    /// takes seconds on a busy disk, and an opening of it then is no second opening (TASK-648). A
+    /// this process closes on whatever thread drops it last, its last commits uploaded, which
+    /// takes seconds on a busy host, and an opening of it then is no second opening (TASK-648). A
     /// directory no other opening sees claims nothing.
     fn claim(&self) -> io::Result<()> {
         Ok(())
@@ -203,11 +175,10 @@ pub trait Dir: Send + Sync + 'static {
     }
 
     /// cladefs: whether the cell may do I/O in the directory on threads of its own, alongside its
-    /// callers': framing a closed segment off the commit that closed it (TASK-41), and syncing a
-    /// flush's files at once (TASK-92.42). Without, its callers' threads do all of it, one
-    /// operation at a time, in an order their calls alone decide: as a directory needs that fails
-    /// from a number of operations on, as a crash would, at the same version each time it is run
-    /// ([`MemDir::serial`](crate::MemDir::serial), TASK-79.79).
+    /// callers': framing a closed segment off the commit that closed it (TASK-41). Without, its
+    /// callers' threads do all of it, one operation at a time, in an order their calls alone
+    /// decide: as a directory needs that fails from a number of operations on, as a crash would,
+    /// at the same version each time it is run ([`MemDir::serial`](crate::MemDir::serial), TASK-79.79).
     fn concurrent(&self) -> bool {
         true
     }
@@ -242,7 +213,7 @@ pub trait Dir: Send + Sync + 'static {
     }
 
     /// cladefs: per-directory ephemeral read pins shared across all openings of the same cell
-    /// directory so reopen recovery never punches a segment still pinned by an outstanding reader
+    /// directory so that one opened again never punches a segment still pinned by an outstanding reader
     /// (board 15828, review 477 #3012).
     fn punch_pins(&self) -> Arc<crate::cell::PunchPins> {
         Arc::new(crate::cell::PunchPins::default())
@@ -252,7 +223,8 @@ pub trait Dir: Send + Sync + 'static {
 /// Maximum size of a backup peer's log of a segment's commits (board 9316).
 pub const MAX_LOG_BYTES: u64 = 128 << 20;
 
-/// Maximum size of a raw open-segment file read whole during recovery (board 9316).
+/// Maximum size of a segment's raw file, and so of what a backup peer's records may say of one
+/// (board 9316).
 pub const MAX_RAW_SEGMENT_BYTES: u64 = 1 << 30;
 
 /// Whether `err` says a file is not there.
@@ -271,23 +243,7 @@ pub(crate) fn not_found(err: &io::Error) -> bool {
 /// host's page cache had it, a `WRITE` waiting for no disk, and what was written lately read back
 /// from memory, as framings and commits copying extents read it (TASK-91.17, TASK-221, TASK-401);
 /// and every opening of a file, by whatever name, shares its pages. A file removed drops its pages,
-/// its dirty ones unwritten. Until TASK-433, they were written through the host's page cache, read
-/// around it, and synced keeping the open segment's pages there (TASK-92.23). Syncing a file is
-/// `fdatasync` on Linux, and a directory's entries `fsync`, each of which flushes the drive's cache
-/// too. cladefs: on macOS each is an `F_BARRIERFSYNC`, which leaves the drive's cache to `barrier`,
-/// an `F_FULLFSYNC`, but orders what it synced before what is written after (TASK-92.48). They were
-/// std's `sync_data` and `sync_all`, each an `F_FULLFSYNC` there, which flushed the drive's cache
-/// at every sync. Run interleaved, twenty runs of each, by their medians and quartiles,
-/// cell-bench's `burst`, whose commit seals 640 extents in files of their own, flushed in 620 ms
-/// (572-664 ms), and 175 ms since (168-209 ms), the host's load average 4.7-6.4; `durable`'s
-/// commits of one in 9.8 ms (7.7-14.9 ms), and 4.1 ms since (3.6-5.2 ms), the load 6.7-18: measured
-/// with `AT_ONCE`'s at those loads. The trade-off: a sync on macOS is durable as it returns against
-/// the cell's process or the host's kernel crashing, as on Linux, but against the drive losing
-/// power only once a barrier follows; and each point at which the cell says that what it wrote is
-/// durable ends in one: a flush, a closing between commits, a cell's record, an index's first
-/// checkpoint. A plain `fsync` would leave the order to the drive as well, so that a power loss
-/// could keep a commit's record, synced after its data, without the data. macOS is a development
-/// host: extent stores run on Linux.
+/// its dirty ones unwritten. Nothing of it is synced ([`Dir`]).
 ///
 /// cladefs: its changes counted, as it makes them, in its cell's footprint ([`crate::Metered`],
 /// TASK-539.4).
@@ -342,17 +298,12 @@ impl HostDir {
 pub struct DiskDir {
     host: Arc<crate::Host>,
     path: PathBuf,
-    /// The directory, open, for `barrier`.
-    handle: Arc<host_fs::File>,
-    /// The directory's device and inode, fixed for the life of `handle`.
+    /// The directory, open, so that no other is given its inode while this is used.
+    _pinned: host_fs::File,
+    /// The directory's device and inode, fixed while it is `_pinned`.
     id: DirId,
     /// cladefs: the disk of its filesystem (doc-22).
     disk: Arc<bucket_cell::host_disk::HostDisk>,
-    /// Per-directory mutex (shared across all openings of `id` on `host`) serializing
-    /// [`DiskDir::replace`] so separate handles cannot collide on `{path}.new` (review 469 #2968,
-    /// review 470 #2973). Wrapped in `Option` so [`DiskDir::drop`] can drop the handle's `Arc`
-    /// while holding `host.dirs.replacing` (review 498 #3123).
-    replacing: Option<Arc<Mutex<()>>>,
 }
 
 impl DiskDir {
@@ -372,19 +323,11 @@ impl DiskDir {
     /// The directory at `path` on `host`, which exists.
     pub fn new_on(host: &Arc<crate::Host>, path: &Path) -> io::Result<Self> {
         use host_fs::MetadataExt as _;
-        let handle = Arc::new(host_fs::File::open(path)?);
-        let metadata = handle.metadata()?;
+        let pinned = host_fs::File::open(path)?;
+        let metadata = pinned.metadata()?;
         let id = (metadata.dev(), metadata.ino());
         let disk = bucket_cell::host_disk::HostDisk::of_on(host.bucket(), path)?;
-        let replacing = host.dirs.replace_lock(id);
-        Ok(Self {
-            host: Arc::clone(host),
-            path: path.to_owned(),
-            handle,
-            id,
-            disk,
-            replacing: Some(replacing),
-        })
+        Ok(Self { host: Arc::clone(host), path: path.to_owned(), _pinned: pinned, id, disk })
     }
 
     /// The directory at `path` on the process's default host outside `madsim`
@@ -406,26 +349,6 @@ impl DiskDir {
     }
 }
 
-impl Drop for DiskDir {
-    fn drop(&mut self) {
-        // Drop this handle's `Arc<Mutex<()>>` while holding `host.dirs.replacing` so concurrent
-        // closes of the last two handles cannot both observe `strong_count == 2` and leave a dead
-        // weak entry behind (board 7078, review 498 #3123).
-        let mut replacing =
-            self.host.dirs.replacing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(lock) = self.replacing.take() {
-            let ptr = Arc::as_ptr(&lock);
-            drop(lock);
-            if replacing
-                .get(&self.id)
-                .is_some_and(|weak| std::ptr::eq(weak.as_ptr(), ptr) && weak.strong_count() == 0)
-            {
-                replacing.remove(&self.id);
-            }
-        }
-    }
-}
-
 impl Dir for DiskDir {
     type File = DiskFile;
 
@@ -441,7 +364,7 @@ impl Dir for DiskDir {
             Ok(file) => Ok(file),
             Err(err) => {
                 // Remove the empty inode we exclusively created if direct-I/O setup fails so
-                // `create` / `replace` never leaks an orphan file (review 470 #2975).
+                // `create` never leaks an orphan file (review 470 #2975).
                 let _ = host_fs::remove_file(&full);
                 Err(err)
             }
@@ -501,34 +424,6 @@ impl Dir for DiskDir {
         Ok(found)
     }
 
-    fn replace_temp(&self, path: &str) -> Option<String> {
-        Some(format!("{path}.new"))
-    }
-
-    fn replace(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
-        let _replacing = self.replacing.as_ref().expect("DiskDir alive").lock().unwrap();
-        let new = format!("{path}.new");
-        // One a write that stopped left.
-        match host_fs::remove_file(self.path.join(&new)) {
-            Err(err) if !not_found(&err) => return Err(err),
-            _ => {}
-        }
-        // Only clean up `&new` after `create` succeeds so an `AlreadyExists` error from another
-        // concurrent handle can never unlink that writer's temporary file (review 469 #2968).
-        let file = self.create(&new, false)?;
-        let replaced = (|| -> io::Result<()> {
-            file.write_at(bytes, 0)?;
-            file.sync()?;
-            host_fs::rename(self.path.join(&new), self.path.join(path))
-        })();
-        if replaced.is_err() {
-            // Remove the temporary `{path}.new` on write/sync/rename failure so it does not leak
-            // uncounted disk space (board 5448).
-            let _ = host_fs::remove_file(self.path.join(&new));
-        }
-        replaced
-    }
-
     fn create_dir(&self, path: &str) -> io::Result<()> {
         host_fs::create_dir(self.path.join(path))
     }
@@ -546,18 +441,6 @@ impl Dir for DiskDir {
 
     fn prepare_give(&self, path: &str) -> io::Result<Option<PathBuf>> {
         Ok(Some(self.path.join(path)))
-    }
-
-    fn sync_dir(&self, path: &str) -> io::Result<()> {
-        let dir = host_fs::File::open(self.path.join(path))?;
-        #[cfg(target_os = "macos")]
-        {
-            host_fs::sync_with(&dir, &[libc::F_BARRIERFSYNC, libc::F_FULLFSYNC])
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            dir.sync_all()
-        }
     }
 
     /// Takes the directory, counted, each `HostDir` of it taking it once: what is taken in this
@@ -588,18 +471,6 @@ impl Dir for DiskDir {
         self.host.dirs.unclaim_id(self.id);
     }
 
-    fn barrier(&self) -> io::Result<()> {
-        #[cfg(target_os = "macos")]
-        {
-            host_fs::sync_with(&self.handle, &[libc::F_FULLFSYNC])
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = &self.handle;
-            Ok(())
-        }
-    }
-
     fn disk(&self) -> Option<&Arc<bucket_cell::host_disk::HostDisk>> {
         Some(&self.disk)
     }
@@ -625,11 +496,8 @@ pub(crate) struct Locks {
     unclaimed: std::sync::Condvar,
     /// Said as a claim goes ([`Dir::unclaim`]), for async waits ([`closed_on`]).
     unclaimed_event: event_listener::Event,
-    /// Per-directory mutexes serializing [`DiskDir::replace`] across all openings of a directory
-    /// on this host (review 470 #2973).
-    replacing: Mutex<BTreeMap<DirId, std::sync::Weak<Mutex<()>>>>,
     /// Per-directory ephemeral read pins shared across openings of a directory on this host so
-    /// recovery after reopen never punches a segment still held by an active reader or
+    /// one opened again never punches a segment still held by an active reader or
     /// [`crate::LocatedParts`] (board 15828, review 477 #3012).
     punch_pins: Mutex<BTreeMap<DirId, std::sync::Weak<crate::cell::PunchPins>>>,
     /// Per-inode direct-I/O tail cache and write/truncate serializer shared across all sibling
@@ -645,7 +513,6 @@ impl Locks {
             claimed: Mutex::new(BTreeMap::new()),
             unclaimed: std::sync::Condvar::new(),
             unclaimed_event: event_listener::Event::new(),
-            replacing: Mutex::new(BTreeMap::new()),
             punch_pins: Mutex::new(BTreeMap::new()),
             file_tails: Mutex::new(BTreeMap::new()),
         }
@@ -671,17 +538,6 @@ impl Locks {
         let created = Arc::new(crate::cell::PunchPins::default());
         pins.insert(id, Arc::downgrade(&created));
         created
-    }
-
-    pub(crate) fn replace_lock(&self, id: DirId) -> Arc<Mutex<()>> {
-        let mut replacing = self.replacing.lock().unwrap();
-        if let Some(lock) = replacing.get(&id).and_then(std::sync::Weak::upgrade) {
-            return lock;
-        }
-        replacing.retain(|_, weak| weak.strong_count() > 0);
-        let lock = Arc::new(Mutex::new(()));
-        replacing.insert(id, Arc::downgrade(&lock));
-        lock
     }
 
     pub(crate) fn take_id(&self, id: DirId) {
@@ -803,14 +659,6 @@ pub async fn unclaimed_on(host: &crate::Host, path: &Path) -> io::Result<()> {
 /// `MeteredDir`).
 macro_rules! delegate_dir_passthrough {
     () => {
-        fn sync_dir(&self, path: &str) -> io::Result<()> {
-            self.shared.dir.sync_dir(path)
-        }
-
-        fn barrier(&self) -> io::Result<()> {
-            self.shared.dir.barrier()
-        }
-
         fn claim(&self) -> io::Result<()> {
             self.shared.dir.claim()
         }
@@ -822,17 +670,13 @@ macro_rules! delegate_dir_passthrough {
         fn unclaim(&self) {
             self.shared.dir.unclaim()
         }
-
-        fn replace_temp(&self, path: &str) -> Option<String> {
-            self.shared.dir.replace_temp(path)
-        }
     };
 }
 
 pub(crate) use delegate_dir_passthrough;
 
 /// cladefs: how long an opening waits for a cell of its directory closing in this process
-/// (TASK-648): a close makes its last commits durable, seconds on a busy disk.
+/// (TASK-648): a close uploads its last commits, seconds on a busy host.
 const CLOSING_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// A directory's device and inode, which name it however a path names it.
@@ -840,7 +684,7 @@ type DirId = (u64, u64);
 
 /// cladefs: a file of the host's disk, bypassing its page cache ([`DiskDir`]): read and written by
 /// the blocks around what is asked, from memory aligned to them, the block ending the last write
-/// held, so that an append, a log's, reads nothing back (`bucket_cell::direct`, TASK-433).
+/// held, so that an append reads nothing back (`bucket_cell::direct`, TASK-433).
 /// Sibling handles to the same inode share one per-inode `tail` mutex so overlapping writes and
 /// truncates stay strictly serialized (review 705 #4378).
 pub struct DiskFile {
@@ -897,25 +741,6 @@ impl File for DiskFile {
     fn size(&self) -> io::Result<u64> {
         let tail = self.tail_lock();
         Ok(tail.logical_len(self.file.metadata()?.len()))
-    }
-
-    fn sync(&self) -> io::Result<()> {
-        {
-            // Retry any pending tail truncation before syncing, then drop `tail_lock` so
-            // blocking `fdatasync` never stalls sibling `size()` / `write_at()` calls; callers
-            // needing write-vs-sync serialization hold `pages::Shared::backing` or own a
-            // single-writer framed file.
-            let mut tail = self.tail_lock();
-            bucket_cell::direct::flush_pending_len(&self.file, &mut tail)?;
-        }
-        #[cfg(target_os = "macos")]
-        {
-            host_fs::sync_with(&self.file, &[libc::F_BARRIERFSYNC, libc::F_FULLFSYNC])
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            self.file.sync_data()
-        }
     }
 
     /// Held as no write is in flight, as [`DiskFile::size`] is: clears the shared per-inode

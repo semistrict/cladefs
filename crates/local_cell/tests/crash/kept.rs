@@ -16,7 +16,7 @@
 //! leave nothing they should have collected (TASK-390).
 
 use super::host_runtime::HostRuntime;
-use super::rounds::{BLOCK, CELL, DESCRIPTION, Model, OPTIONS, Uploading, workload_uploading};
+use super::rounds::{CELL, DESCRIPTION, Model, OPTIONS, Uploading, workload_uploading};
 use bucket_cell::bucket::{ByteRange, Error as BucketError, Meta, Object, PutMode, Version};
 use bucket_cell::collector;
 use bucket_cell::fetch::{Budget, Limits};

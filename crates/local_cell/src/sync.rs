@@ -84,7 +84,7 @@ pub fn wait_here<F: std::future::Future>(future: F) -> F::Output {
 }
 
 /// cladefs: a lock its takers await, holding no thread meanwhile (board 2944): for the cell's
-/// locks held across work others wait for, its commit's and its flush's. Taken by one at a time;
+/// locks held across work others wait for, its commit's. Taken by one at a time;
 /// its guard, dropped, lets the next take it. Shared beyond one cell, as the cells a base is
 /// attached to share it: a panic holding it aborts the extent daemon, as one holding a `SharedLock` does
 /// ([`crate::shared::Awaited`], board 1228).

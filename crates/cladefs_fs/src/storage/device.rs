@@ -57,8 +57,8 @@ pub struct OpenCellDevice {
     /// as fields drop in order, so that it lets the cell go last, closing it.
     #[allow(dead_code, reason = "held for its drop")]
     holder: Option<Arc<dyn std::any::Any + Send + Sync>>,
-    /// cladefs: whether its ordered commits complete once ordered, leaving the wait for the host's
-    /// WAL to its user's [`OpenCell::durable`] ([`OpenCellDevice::deferring_durability`]).
+    /// cladefs: whether its ordered commits complete once ordered, leaving the wait for the cell's
+    /// backup peer to its user's [`OpenCell::durable`] ([`OpenCellDevice::deferring_durability`]).
     unwaited: bool,
 }
 
@@ -134,7 +134,7 @@ impl OpenCellDevice {
     }
 
     /// cladefs: the device, its ordered commits (its flushes and roots) completing once ordered,
-    /// without the wait for the host's WAL a `Fsync::Wal` cell's ordered commit has
+    /// without the wait for the backup peer that a `Fsync::Wal` cell's ordered commit has
     /// ([`OpenCell::commit_ordered_unwaited`]): for a user that acknowledges nothing it committed
     /// until [`OpenCell::durable`] returns, which makes many cells' commits durable at once (a
     /// SQLite cell of a process holding thousands, board 16889).

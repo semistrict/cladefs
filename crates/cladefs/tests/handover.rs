@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 //! A cell whose VM process goes is whole for the next one that opens it, as of its last commit,
-//! durable or only ordered, as a guest's fsyncs are (TASK-26.6.2), for as long as its daemon serves:
+//! uploaded or only ordered, as a guest's fsyncs are (TASK-26.6.2), for as long as its daemon serves:
 //! what it committed the daemon has, uploaded or not yet. An ephemeral cell ends with its VM, which
 //! can't be suspended to have another VM process open it.
 

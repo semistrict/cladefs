@@ -9,8 +9,8 @@
 //!
 //! Its extents' files (`data`) are held in the cache, one set of pages a file however many times
 //! and by whatever names it is opened: any opening of a name whose file is cached shares its
-//! pages, however it is opened, so that what of it is dirty is nowhere else. Its other files, logs
-//! and descriptions, written a little at a time and read back seldom, go to the directory's own
+//! pages, however it is opened, so that what of it is dirty is nowhere else. Its other files,
+//! written a little at a time and read back seldom, go to the directory's own
 //! as they are. A file removed, or replaced by a rename, is unlinked, unless it is at another name
 //! still: its openings go on with its pages, and the last drops them, the dirty ones unwritten.
 
@@ -136,15 +136,6 @@ impl<D: Dir> Dir for CachedDir<D> {
         if let Some(moved) = moved {
             files.insert(to.to_owned(), moved);
         }
-        Self::forget(&files, replaced);
-        Ok(())
-    }
-
-    /// A file it replaces is unlinked, unless it is at another name still.
-    fn replace(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
-        self.shared.dir.replace(path, bytes)?;
-        let mut files = self.shared.files.lock().unwrap();
-        let replaced = files.remove(path);
         Self::forget(&files, replaced);
         Ok(())
     }
@@ -283,13 +274,6 @@ impl<F: File> File for CachedFile<F> {
         match self {
             Self::Raw(file) => file.size(),
             Self::Cached(cached) => cached.size(),
-        }
-    }
-
-    fn sync(&self) -> io::Result<()> {
-        match self {
-            Self::Raw(file) => file.sync(),
-            Self::Cached(cached) => cached.sync(),
         }
     }
 

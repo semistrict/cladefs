@@ -382,7 +382,7 @@ pub fn place_open_cell(
     Ok(described)
 }
 
-/// Opens the cell in the directory at `path` on `host` for an opening, its write-ahead log recovered
+/// Opens the cell in the directory at `path` on `host` for an opening
 /// ([`LocalCell::recover`]): [`Unmade`] if its maker is making it still, [`NoCell`] if there is none.
 pub fn recover_host_on(host: &Arc<Host>, path: &Path) -> Result<Recovering<HostDir>, Error> {
     // Asked before the directory is claimed too, so that looking for a cell that isn't there keeps no

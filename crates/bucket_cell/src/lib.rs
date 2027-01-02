@@ -692,7 +692,7 @@ rules! {
     /// A pass keeps, of the parent's state at a referenced origin, what recovering it reads,
     /// not only the objects holding its extents: a child with no checkpoint of its own recovers
     /// through it (TASK-395.4).
-    /// Spec: `bucket/NoForkPointsKept` (`crates/spec_models/src/bucket.rs`).
+    /// Spec: `bucket/NoOriginsKept` (`crates/spec_models/src/bucket.rs`).
     origins_kept,
     /// A version's clone creates its record, saying it is being made, before its reference
     /// ([`lifecycle::fork_version`]): a reference then always has a record naming its origin, by

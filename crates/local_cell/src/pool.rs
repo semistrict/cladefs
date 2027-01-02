@@ -7,8 +7,7 @@
 //! first finds none free and kept for the process's life, taking jobs from one queue.
 //!
 //! Before it, each cell started a thread of its own for each piece of its work, its framer's, its
-//! syncer's, its opener's, and threads of their own for a framing's parts and a flush's syncs:
-//! thousands of open cells started and ended threads at every commit, and nothing bounded how
+//! opener's, and threads of their own for a framing's parts: thousands of open cells started and ended threads at every commit, and nothing bounded how
 //! many ran. tokio's blocking pool bounds them no better: its threads idle 10 s before they go, and
 //! hundreds of guests committing at once kept 112 of them
 //! (`hundreds_of_writers_flush_on_threads_they_share`, board 744).
@@ -52,7 +51,7 @@ pub fn threads() -> usize {
     })
 }
 
-/// What the pool's threads are named, which a trace of the host's syncs tells from the threads that
+/// What the pool's threads are named, which a trace of the host's I/O tells from the threads that
 /// queued their jobs (TASK-369).
 pub const NAME: &str = "store pool";
 
@@ -211,7 +210,7 @@ impl State {
 }
 
 /// The process's pool; with the `shuttle` feature, each Shuttle execution's own, so that its
-/// threads are of its own schedule alone (as `durability::helping`'s count is, TASK-221).
+/// threads are of its own schedule alone.
 #[cfg(not(madsim))]
 fn pool() -> &'static Pool {
     #[cfg(not(feature = "shuttle"))]
@@ -530,7 +529,7 @@ mod tests {
     }
 
     /// Jobs waiting for one queued behind them hold no thread it needs, however many they are: as
-    /// framers wait for their segments to be made durable, and for a disk that fails (board 19668).
+    /// framers wait for a disk that fails (board 19668).
     #[test]
     fn jobs_between_their_turns_hold_no_thread() {
         let released = Arc::new(std::sync::atomic::AtomicBool::new(false));

@@ -62,9 +62,6 @@ pub struct Footprint {
     charging: Mutex<Charging>,
     /// Its files and directories by name, while its cell is open.
     opened: Mutex<Opened>,
-    /// Serializes [`crate::Metered`]'s `replace` together with its footprint reconciliation across
-    /// all openings sharing this footprint (review 470 #2974).
-    replacing: Mutex<()>,
 }
 
 /// A footprint's names, while any opening of its cell is alive.
@@ -81,9 +78,6 @@ struct Opened {
     files: HashMap<String, Arc<FileLen>>,
     /// Its directories, by path.
     dirs: BTreeSet<String>,
-    /// An in-flight `Dir::replace` temporary file counted alongside the old file until committed or
-    /// dropped (board 14993).
-    staged: Option<Arc<FileLen>>,
     /// Whether its cell directory went while it was open, which counted it closed.
     forgotten: bool,
 }
@@ -103,16 +97,7 @@ impl Footprint {
                 forgotten: false,
             }),
             opened: Mutex::default(),
-            replacing: Mutex::new(()),
         })
-    }
-
-    /// Runs `f` while holding this footprint's replacement lock so filesystem `replace` and
-    /// temporary-file footprint reconciliation stay ordered across concurrent openings (review
-    /// 470 #2974).
-    pub(crate) fn with_replace<T>(&self, f: impl FnOnce() -> T) -> T {
-        let _replacing = self.replacing.lock().unwrap();
-        f()
     }
 
     /// The bytes its cell's files take, counted.
@@ -402,18 +387,11 @@ impl Footprint {
     /// finds in place of what was counted before; the files counted before, at names it may have
     /// changed, counted no more.
     pub(crate) fn taken<D: Dir>(&self, dir: &D) -> io::Result<()> {
-        // Serialize relisting with any in-flight `Metered::replace` so `taken()` never forgets
-        // staged replacement bytes while the temporary file has not yet been created or grown on
-        // disk (review 483 #3045). Lock order: `replacing` -> `opened` -> `charging`.
-        let _replacing = self.replacing.lock().unwrap();
         let mut opened = self.opened.lock().unwrap();
         if opened.takings == 0 {
             let found = dir.entries()?;
             for file in opened.files.values() {
                 file.forgotten();
-            }
-            if let Some(staged) = opened.staged.take() {
-                staged.forgotten();
             }
             let (files, dirs) = self.found(found);
             opened.files = files;
@@ -514,9 +492,6 @@ impl Footprint {
         for file in std::mem::take(&mut opened.files).into_values() {
             file.forgotten();
         }
-        if let Some(staged) = opened.staged.take() {
-            staged.forgotten();
-        }
         opened.dirs.clear();
         let was_open = opened.openings > 0 && !opened.forgotten;
         opened.forgotten = true;
@@ -610,69 +585,6 @@ impl Footprint {
         }
     }
 
-    /// Counts a replacement file of `len` bytes alongside the existing file at `path` before
-    /// `Dir::replace` runs, so both `take_peak` and live admission observe old + new on disk
-    /// together (board 14993).
-    pub(crate) fn stage_replace(self: &Arc<Self>, path: &str, len: u64) -> StagedReplace {
-        let unframed = unframed_path(path);
-        let file = Arc::new(FileLen { state: Mutex::new(LenState::default()) });
-        let mut opened = self.opened.lock().unwrap();
-        if !opened.forgotten {
-            file.renamed(self, 1, unframed);
-            file.grow(self, len);
-            opened.staged = Some(file.clone());
-        }
-        StagedReplace { footprint: self.clone(), file: Some(file), len, unframed }
-    }
-
-    /// Commits a previously staged replacement at `path`, uncounting the old file and installing
-    /// the already-counted replacement under `path` (board 14993).
-    pub(crate) fn commit_replace(&self, path: &str, mut staged: StagedReplace) {
-        if let Some(file) = staged.file.take() {
-            let mut opened = self.opened.lock().unwrap();
-            opened.staged = None;
-            if !opened.forgotten {
-                if file.is_counted() {
-                    self.unname(&mut opened, path);
-                    let prev = opened.files.insert(path.to_owned(), file);
-                    debug_assert!(prev.is_none(), "{path} named twice");
-                } else {
-                    // `taken()` relisted while `dir.replace` ran and forgot `staged`; reconcile
-                    // `path` cleanly to the committed replacement length.
-                    drop(opened);
-                    self.replaced(path, staged.len);
-                }
-            }
-        }
-    }
-
-    /// The file at `path` replaced by one of `len` bytes.
-    pub(crate) fn replaced(&self, path: &str, len: u64) {
-        let file = Arc::new(FileLen { state: Mutex::new(LenState::default()) });
-        let mut opened = self.opened.lock().unwrap();
-        self.unname(&mut opened, path);
-        self.name(&mut opened, path, &file);
-        drop(opened);
-        file.grow(self, len);
-    }
-
-    /// Ensures `path` is counted for at least `len` bytes without shrinking any larger charge
-    /// already tracked for it (used when a failed `replace` cannot inspect its temporary file;
-    /// board 5448, review 469 #2969).
-    pub(crate) fn at_least(&self, path: &str, len: u64) {
-        let mut opened = self.opened.lock().unwrap();
-        let file = match opened.files.get(path) {
-            Some(existing) => existing.clone(),
-            None => {
-                let file = Arc::new(FileLen { state: Mutex::new(LenState::default()) });
-                self.name(&mut opened, path, &file);
-                file
-            }
-        };
-        drop(opened);
-        file.grow(self, len);
-    }
-
     /// The directory at `path` made.
     pub(crate) fn made_dir(&self, path: &str) {
         let mut opened = self.opened.lock().unwrap();
@@ -699,29 +611,6 @@ impl Footprint {
     fn unname(&self, opened: &mut Opened, path: &str) {
         if let Some(file) = opened.files.remove(path) {
             file.renamed(self, -1, unframed_path(path));
-        }
-    }
-}
-
-/// A replacement file staged for `Dir::replace` while both old and new files exist on disk
-/// (board 14993). Dropping it without [`Footprint::commit_replace`] discharges its staged bytes.
-pub(crate) struct StagedReplace {
-    footprint: Arc<Footprint>,
-    file: Option<Arc<FileLen>>,
-    len: u64,
-    unframed: bool,
-}
-
-impl Drop for StagedReplace {
-    fn drop(&mut self) {
-        if let Some(file) = self.file.take() {
-            let mut opened = self.footprint.opened.lock().unwrap();
-            if opened.staged.as_ref().is_some_and(|staged| Arc::ptr_eq(staged, &file)) {
-                opened.staged = None;
-            }
-            if file.is_counted() {
-                file.renamed(&self.footprint, -1, self.unframed);
-            }
         }
     }
 }
@@ -1503,11 +1392,6 @@ impl FileLen {
     fn forgotten(&self) {
         let mut state = self.state.lock().unwrap();
         (state.names, state.open_names) = (0, 0);
-    }
-
-    /// Whether this file is still actively counted under a name (not forgotten by `forget`/`taken`).
-    fn is_counted(&self) -> bool {
-        self.state.lock().unwrap().counted()
     }
 
     /// It has `names` names more (or fewer), `open` of them under `open-*` if so: counted or

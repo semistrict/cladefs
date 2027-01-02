@@ -99,24 +99,12 @@ impl Dir for Stalling {
         self.dir.link(from, to)
     }
 
-    fn replace(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
-        self.dir.replace(path, bytes)
-    }
-
     fn create_dir(&self, path: &str) -> io::Result<()> {
         self.dir.create_dir(path)
     }
 
     fn list(&self, path: &str) -> io::Result<Vec<String>> {
         self.dir.list(path)
-    }
-
-    fn sync_dir(&self, path: &str) -> io::Result<()> {
-        self.dir.sync_dir(path)
-    }
-
-    fn barrier(&self) -> io::Result<()> {
-        self.dir.barrier()
     }
 
     fn index(&self) -> Option<Arc<Index>> {

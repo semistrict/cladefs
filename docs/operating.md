@@ -981,7 +981,7 @@ There is no suspending, stopping or restarting a VM and going on with its epheme
 - **The VM moves to another host:** its cells move with it, [as below](#peer-live-migration-of-ephemeral-cells).
   The VM process, paused on the source, can take them back if the move is given up.
 - **The VM process exited,** whatever the reason: call `DeleteCell` for each of its ephemeral cells.
-  Nothing else can be done with them: opening one, or beginning a hand-over of it, fails with `ESTALE`.
+  Nothing else is to be done with them: what they held is kept for no other VM.
 - **The daemon or its host ended:** they are lost ([what the control plane does](#what-the-control-plane-keeps-and-does)).
 
 To stop a VM and go on later, give it persistent cells, and [save its RAM as a version](#snapshotting-and-restoring-across-hosts) if that is to be kept.

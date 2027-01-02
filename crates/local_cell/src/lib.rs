@@ -48,7 +48,7 @@
 //! ([`peer_wal`]).
 //!
 //! A cell is opened by one process at a time ([`Dir::take`]), and once in it. On a host,
-//! [`MakingDir`] makes the cell directory and [`recover_host_on`] takes it for opening.
+//! [`MakingDir`] makes the cell directory and [`recover_host_on`] claims it for opening.
 //! [`delete_host_on`] removes the directory once the cell is deleted from the bucket.
 //!
 //! **Commits.** A commit is a barrier: it seals the extents written before it, copying each whose
