@@ -117,8 +117,14 @@ fi
 echo "BUCKET_READY ip=${BUCKET_IP} port=${BUCKET_PORT} pid=${S3_PID}"
 
 # Keep service alive (and surface the server's log if it exits unexpectedly).
-if ! wait "$S3_PID"; then
-    echo "S3_EXITED_ERROR"
+RC=0
+wait "$S3_PID" || RC=$?
+if [ "$RC" -ne 0 ]; then
+    # No cell can be read without it: say so, or the branch looks like one of a cell that is stuck.
+    KERN=$(busybox dmesg 2>/dev/null | grep -iE "oom|killed process|out of memory" | tail -n 3 | tr '\n' ' ')
+    LAST=$(tail -n 2 "$LOG_FILE" 2>/dev/null | tr '\n' ' ')
+    printf 'falsim-sdk 1 always fail bucket_s3_exited rc=%s kernel: %s log: %s\n' "$RC" "${KERN:-none}" "$LAST" > /dev/falsim 2>/dev/null || true
+    echo "S3_EXITED_ERROR rc=$RC kernel: ${KERN:-none}"
     cat "$LOG_FILE" || true
     exit 1
 fi

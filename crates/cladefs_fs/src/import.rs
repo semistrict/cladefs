@@ -142,6 +142,334 @@ pub(crate) fn open_regular_file(
     Ok((opened, metadata))
 }
 
+/// Linux `statfs.f_type` magics for memory-backed filesystems that live in RAM with no disk page
+/// cache and reject `O_DIRECT` with `EINVAL`.
+#[cfg(target_os = "linux")]
+const TMPFS_MAGIC: u64 = 0x0102_1994;
+#[cfg(target_os = "linux")]
+const RAMFS_MAGIC: u64 = 0x8584_58f6;
+
+/// Buffer size used by [`DirectFileReader`] and [`DirectFileWriter`] for `O_DIRECT` streaming I/O
+/// (multiple of [`bucket_cell::direct::DIRECT_BLOCK`]).
+const DIRECT_READ_CHUNK: usize = 64 << 10;
+
+/// Returns whether `fd` resides on a Linux RAM-backed filesystem (`tmpfs`/`ramfs`) that has no
+/// disk page cache and rejects `O_DIRECT` with `EINVAL`.
+#[cfg(target_os = "linux")]
+pub(crate) fn is_ram_backed_fs(fd: std::os::fd::RawFd, path: &Path) -> anyhow::Result<bool> {
+    // SAFETY: Zeroed `statfs` filled by `fstatfs` on a valid open file descriptor.
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is valid and `stat` is writable.
+    if unsafe { libc::fstatfs(fd, &raw mut stat) } != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(
+            anyhow::Error::new(Errno::EIO).context(format!("{}: fstatfs: {err}", path.display()))
+        );
+    }
+    Ok(matches!(stat.f_type as u64, TMPFS_MAGIC | RAMFS_MAGIC))
+}
+
+/// Configures an opened regular file descriptor to bypass the host OS page cache (`O_DIRECT` on
+/// Linux, `F_NOCACHE` on macOS) and clears `O_NONBLOCK` if set, so host-side imports stay within
+/// the daemon's single memory budget (TASK-433).
+///
+/// Returns `Ok(false)` only on Linux RAM-backed filesystems (`tmpfs`/`ramfs`, which have no disk
+/// page cache and reject `O_DIRECT` with `EINVAL`). Fails hard on disk-backed filesystems if
+/// page-cache bypass or `STATX_DIOALIGN` compatibility is refused.
+pub(crate) fn bypass_disk_page_cache(file: &std::fs::File, path: &Path) -> anyhow::Result<bool> {
+    use std::os::fd::AsRawFd as _;
+    let fd = file.as_raw_fd();
+    // SAFETY: `fd` is a valid open regular file descriptor owned by `file`.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(anyhow::Error::new(Errno::EIO)
+            .context(format!("{}: fcntl(F_GETFL): {err}", path.display())));
+    }
+    #[cfg(target_os = "linux")]
+    let needs_direct = !is_ram_backed_fs(fd, path)?;
+    #[cfg(target_os = "linux")]
+    let target_flags = if needs_direct {
+        (flags & !libc::O_NONBLOCK) | libc::O_DIRECT
+    } else {
+        flags & !libc::O_NONBLOCK
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (needs_direct, target_flags) = (true, flags & !libc::O_NONBLOCK);
+    if target_flags != flags {
+        // SAFETY: `fd` is a valid open regular file descriptor owned by `file`.
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, target_flags) } < 0 {
+            let err = std::io::Error::last_os_error();
+            let errno = err.raw_os_error().map_or(Errno::EIO, Errno::from_raw);
+            return Err(anyhow::Error::new(errno)
+                .context(format!("{}: setting O_DIRECT/blocking flags: {err}", path.display())));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if needs_direct {
+        bucket_cell::direct::verify_linux_dio_align(fd, path).map_err(|err| {
+            let errno = err.raw_os_error().map_or(Errno::EINVAL, Errno::from_raw);
+            anyhow::Error::new(errno).context(err.to_string())
+        })?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: `fd` is a valid open regular file descriptor owned by `file`.
+        if unsafe { libc::fcntl(fd, libc::F_NOCACHE, 1) } != 0 {
+            let err = std::io::Error::last_os_error();
+            let errno = err.raw_os_error().map_or(Errno::EIO, Errno::from_raw);
+            return Err(anyhow::Error::new(errno)
+                .context(format!("{}: setting F_NOCACHE: {err}", path.display())));
+        }
+    }
+    Ok(needs_direct)
+}
+
+/// Reads an exact `DIRECT_BLOCK`-aligned slice at `offset` from `file`, returning `UnexpectedEof`
+/// on a short or mid-block truncated read so `O_DIRECT` never retries with an unaligned offset.
+pub(crate) fn read_exact_aligned_at(
+    file: &std::fs::File,
+    mut buf: &mut [u8],
+    mut offset: u64,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt as _;
+    let block = bucket_cell::direct::DIRECT_BLOCK;
+    while !buf.is_empty() {
+        debug_assert!(
+            offset.is_multiple_of(block)
+                && (buf.len() as u64).is_multiple_of(block)
+                && (buf.as_ptr() as usize).is_multiple_of(block as usize),
+            "O_DIRECT read_at requires DIRECT_BLOCK alignment"
+        );
+        match file.read_at(buf, offset) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF reading file",
+                ));
+            }
+            Ok(read) if !(read as u64).is_multiple_of(block) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "short unaligned read on file",
+                ));
+            }
+            Ok(read) => {
+                buf = &mut buf[read..];
+                offset = offset.saturating_add(read as u64);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+/// Sequential [`Read`] adapter over a regular file bypassing the host OS page cache (`O_DIRECT` /
+/// `F_NOCACHE`) via a `DIRECT_BLOCK`-aligned bounce [`bucket_cell::direct::Buffer`].
+pub(crate) struct DirectFileReader {
+    file: std::fs::File,
+    buf: bucket_cell::direct::Buffer,
+    direct: bool,
+    expected_len: u64,
+    offset: u64,
+    pos: usize,
+    filled: usize,
+    eof: bool,
+}
+
+impl DirectFileReader {
+    pub(crate) fn new(file: std::fs::File, path: &Path) -> anyhow::Result<Self> {
+        let expected_len =
+            file.metadata().with_context(|| format!("stat {}", path.display()))?.len();
+        let direct = bypass_disk_page_cache(&file, path)?;
+        Ok(Self {
+            file,
+            buf: bucket_cell::direct::Buffer::new(DIRECT_READ_CHUNK),
+            direct,
+            expected_len,
+            offset: 0,
+            pos: 0,
+            filled: 0,
+            eof: false,
+        })
+    }
+
+    pub(crate) fn rewind(&mut self) {
+        self.offset = 0;
+        self.pos = 0;
+        self.filled = 0;
+        self.eof = false;
+    }
+
+    /// Processes a single `pread` return value `got` against `current_len` and `expected_len`,
+    /// distinguishing genuine EOF from premature truncation or a mid-file short read.
+    fn classify_read_result(
+        offset: u64,
+        got: usize,
+        direct: bool,
+        expected_len: u64,
+        current_len: impl FnOnce() -> std::io::Result<u64>,
+    ) -> std::io::Result<(u64, bool)> {
+        let block = bucket_cell::direct::DIRECT_BLOCK;
+        if got == 0 {
+            if offset < expected_len {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!("file truncated at {offset} of {expected_len} bytes"),
+                ));
+            }
+            return Ok((offset, true));
+        }
+        let end = offset.saturating_add(got as u64);
+        if (got as u64).is_multiple_of(block) {
+            return Ok((end, false));
+        }
+        let actual_len = current_len()?;
+        if end < actual_len {
+            if direct {
+                return Err(std::io::Error::other(format!(
+                    "short unaligned O_DIRECT read of {got} bytes at {offset} before EOF ({actual_len})"
+                )));
+            }
+            // Non-direct descriptor (e.g. tmpfs): short read before EOF can safely continue.
+            return Ok((end, false));
+        }
+        if end < expected_len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("file truncated at {end} of {expected_len} bytes"),
+            ));
+        }
+        Ok((end, true))
+    }
+}
+
+impl Read for DirectFileReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        use std::os::unix::fs::FileExt as _;
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.pos == self.filled {
+            if self.eof {
+                return Ok(0);
+            }
+            let got = loop {
+                match self.file.read_at(self.buf.bytes_mut(), self.offset) {
+                    Ok(n) => break n,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(err) => return Err(err),
+                }
+            };
+            let (next_offset, is_eof) = Self::classify_read_result(
+                self.offset,
+                got,
+                self.direct,
+                self.expected_len,
+                || self.file.metadata().map(|m| m.len()),
+            )?;
+            self.pos = 0;
+            self.filled = got;
+            self.offset = next_offset;
+            self.eof = is_eof;
+            if got == 0 {
+                return Ok(0);
+            }
+        }
+        let avail = self.filled - self.pos;
+        let take = avail.min(out.len());
+        out[..take].copy_from_slice(&self.buf.bytes()[self.pos..self.pos + take]);
+        self.pos += take;
+        Ok(take)
+    }
+}
+
+/// Streaming writer that bypasses the host OS page cache (`O_DIRECT` / `F_NOCACHE`) using one
+/// fixed-size `DIRECT_BLOCK`-aligned [`bucket_cell::direct::Buffer`], padding only the final block
+/// on [`Self::finish`] and truncating to the exact byte length.
+#[cfg(all(target_os = "linux", not(madsim)))]
+pub(crate) struct DirectFileWriter {
+    file: std::fs::File,
+    path: PathBuf,
+    buf: bucket_cell::direct::Buffer,
+    buffered: usize,
+    written: u64,
+}
+
+#[cfg(all(target_os = "linux", not(madsim)))]
+impl DirectFileWriter {
+    pub(crate) fn create(path: &Path) -> anyhow::Result<Self> {
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)
+            .with_context(|| format!("creating {}", path.display()))?;
+        bypass_disk_page_cache(&file, path)?;
+        Ok(Self {
+            file,
+            path: path.to_owned(),
+            buf: bucket_cell::direct::Buffer::new(DIRECT_READ_CHUNK),
+            buffered: 0,
+            written: 0,
+        })
+    }
+
+    pub(crate) fn write_all(&mut self, mut bytes: &[u8]) -> anyhow::Result<()> {
+        use std::os::unix::fs::FileExt as _;
+        let cap = DIRECT_READ_CHUNK;
+        while !bytes.is_empty() {
+            let take = bytes.len().min(cap - self.buffered);
+            self.buf.bytes_mut()[self.buffered..self.buffered + take]
+                .copy_from_slice(&bytes[..take]);
+            self.buffered += take;
+            bytes = &bytes[take..];
+            if self.buffered == cap {
+                self.file
+                    .write_all_at(self.buf.bytes(), self.written)
+                    .with_context(|| format!("writing {}", self.path.display()))?;
+                self.written = self.written.saturating_add(cap as u64);
+                self.buffered = 0;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> anyhow::Result<()> {
+        use std::os::unix::fs::FileExt as _;
+        let block = bucket_cell::direct::DIRECT_BLOCK as usize;
+        if self.buffered > 0 {
+            let aligned = self.buffered.div_ceil(block) * block;
+            let slice = &mut self.buf.bytes_mut()[..aligned];
+            if aligned > self.buffered {
+                slice[self.buffered..].fill(0);
+            }
+            self.file
+                .write_all_at(slice, self.written)
+                .with_context(|| format!("writing {}", self.path.display()))?;
+            let total = self.written.saturating_add(self.buffered as u64);
+            if aligned > self.buffered {
+                self.file
+                    .set_len(total)
+                    .with_context(|| format!("sizing {}", self.path.display()))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Writes `bytes` to `path` bypassing the host OS page cache (`O_DIRECT` / `F_NOCACHE`), padding
+/// the final block and truncating to the exact byte length so scratch scripts/xattr files never
+/// populate ext4's page cache.
+#[cfg(all(target_os = "linux", not(madsim)))]
+pub(crate) fn write_file_direct(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let mut writer = DirectFileWriter::create(path)?;
+    writer.write_all(bytes)?;
+    writer.finish()
+}
+
 /// cladefs: makes a memory cell at `path` on `host` as [`import_memory`] does, the new cell `of`
 /// says, kept as `keeping` says (board 11222); when `ephemeral` is true, creates a standalone host-local
 /// ephemeral memory cell with zero bucket uploads (`make_version` must be false).
@@ -159,7 +487,7 @@ pub async fn import_memory_keeping_on(
     }
     let page = cladefs_core::OpenCell::BLOCK_SIZE as u64;
     let source_path = file.to_owned();
-    let (mut source, size) = host_fs::blocking_async(move || -> Result<_, Error> {
+    let (source, size) = host_fs::blocking_async(move || -> Result<_, Error> {
         let (opened, metadata) = open_regular_file(&source_path, false).map_err(Error::new)?;
         let size = metadata.len();
         if size == 0 || !size.is_multiple_of(page) {
@@ -168,6 +496,7 @@ pub async fn import_memory_keeping_on(
                 source_path.display()
             )));
         }
+        bypass_disk_page_cache(&opened, &source_path).map_err(Error::new)?;
         Ok((opened, size))
     })
     .await?;
@@ -209,12 +538,14 @@ pub async fn import_memory_keeping_on(
         let blocks = opening.await.map_err(Error::new)?;
         blocks.resize_async(size).await.map_err(Error::new)?;
         let page = blocks.block_size() as usize;
-        let mut buffer = vec![0u8; MEMORY_IMPORT_BYTES];
+        let mut buffer = bucket_cell::direct::Buffer::new(MEMORY_IMPORT_BYTES);
         let mut offset = 0u64;
         while offset < size {
             let len = (size - offset).min(MEMORY_IMPORT_BYTES as u64) as usize;
-            let chunk = &mut buffer[..len];
-            host_fs::blocking_async(|| source.read_exact(chunk)).await.map_err(Error::new)?;
+            let chunk = &mut buffer.bytes_mut()[..len];
+            host_fs::blocking_async(|| read_exact_aligned_at(&source, chunk, offset))
+                .await
+                .map_err(Error::new)?;
             for (at, run) in runs_of_zeros(chunk, page) {
                 let at = offset + at as u64;
                 let written = match run {
@@ -1163,7 +1494,9 @@ fn read_small(layout: &Path, components: &[&str]) -> anyhow::Result<Vec<u8>> {
         return Err(too_large());
     }
     let mut read = Vec::with_capacity(len as usize);
-    file.take(MAX_MANIFEST + 1)
+    let reader = DirectFileReader::new(file, &path)?;
+    reader
+        .take(MAX_MANIFEST + 1)
         .read_to_end(&mut read)
         .with_context(|| format!("reading {}", path.display()))?;
     if read.len() as u64 > MAX_MANIFEST {
@@ -1185,12 +1518,12 @@ struct Verified {
     /// Where it is in the layout: no longer what is read.
     path: PathBuf,
     /// The blob, rewound: what is applied.
-    file: std::fs::File,
+    file: DirectFileReader,
 }
 
 /// A layer's blob as it is applied, hashing what is read of it ([`OciImage::import_hashed`]).
 struct Hashing {
-    file: std::fs::File,
+    file: DirectFileReader,
     hasher: Sha256,
 }
 
@@ -1205,10 +1538,10 @@ impl Read for Hashing {
 /// The blob `digest` names in `layout`, a layer, opened once, its contents checked against it,
 /// and rewound: what is applied (board 8541, board 15182).
 fn verified_blob(layout: &Path, digest: &str) -> anyhow::Result<Verified> {
-    use std::io::Seek as _;
     let hex = blob_hex(digest)?;
     let path = layout.join("blobs/sha256").join(hex);
-    let mut file = open_regular_under(layout, &["blobs", "sha256", hex])?;
+    let raw = open_regular_under(layout, &["blobs", "sha256", hex])?;
+    let mut file = DirectFileReader::new(raw, &path)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0; CHUNK];
     loop {
@@ -1220,7 +1553,7 @@ fn verified_blob(layout: &Path, digest: &str) -> anyhow::Result<Verified> {
         hasher.update(&buf[..len]);
     }
     check_digest(digest, hasher.finalize().as_slice())?;
-    file.rewind().with_context(|| format!("rewinding {}", path.display()))?;
+    file.rewind();
     Ok(Verified { path, file })
 }
 

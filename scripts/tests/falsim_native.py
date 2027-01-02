@@ -24,7 +24,7 @@ class NativeTest(unittest.TestCase):
         launcher = (TOOLS_FALSIM / "run_kvm_explore.sh").read_text()
         scheduled = re.findall(r'^(?:CORE|EXTRA)_SUITES="([^"]+)"', launcher, re.M)
         self.assertCountEqual(cases, " ".join(scheduled).split())
-        self.assertEqual(len(cases), 34)
+        self.assertEqual(len(cases), 35)
         with tempfile.TemporaryDirectory() as tmp, _MockHotbedBridge() as bridge:
             root = "cladefs-snap://fsnap-test"
             other = "cladefs-snap://fsnap-previous"
@@ -47,6 +47,9 @@ class NativeTest(unittest.TestCase):
                       "uffd_vq_drain_restarted",
                       "peer_wal.peer_attached", "peer_wal.ack_via_peer",
                       "peer_wal.handoff_under_lag", "peer_wal.failover_under_lag",
+                      "peer_wal.recovery_staged", "peer_wal.recovery_with_own_extents",
+                      "peer_wal.waited_for_room", "peer_wal.sent_after_waiting_for_room",
+                      "peer_wal_own_extent_verified", "peer_wal_room_burst_verified",
                       "s3_express_put", "s3_express_directory_list", "s3_express_directory_put"]
             bridge.explore_artifacts = {"report.html": b"html", "repro.json": b'{"seed":1}'}
             report = bridge.explore_report = dict(mode="guided", verdict="passed", passed=1,
@@ -150,7 +153,9 @@ class NativeTest(unittest.TestCase):
             for case, missing in [("uffd_commit_vq", "uffd_vq_commits"),
                                   ("vm_handover", "vm_handover_verified"),
                                   ("mixed", "peer_wal.ack_via_peer"),
-                                  ("s3_express", "s3_express_directory_put")]:
+                                  ("s3_express", "s3_express_directory_put"),
+                                  ("peer_wal_reachability", "peer_wal.recovery_with_own_extents"),
+                                  ("peer_wal_reachability", "peer_wal.sent_after_waiting_for_room")]:
                 probes.remove(missing)
                 report["outcomes"] = [{"max_probes": {
                     f"__falsim_test/falsim-test/exploration::{case}/completed": 1}}]

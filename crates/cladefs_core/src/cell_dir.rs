@@ -392,11 +392,29 @@ impl HandOver {
 /// if it has one. Not synced: brought back by a power loss, it says what the cell's head has
 /// outlived, which its reader finds by the head.
 pub fn unmark_on(local: &std::sync::Arc<local_cell::Host>, dir: &Path, name: &str) -> Result<()> {
-    let removed = local_cell::HostDir::new_on(local, dir).and_then(|dir| dir.remove(name));
-    match removed {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        removed => removed.map_err(|err| failed(dir, "ending what a hand-over says", err)),
+    unmark_many_on(local, dir, &[name])
+}
+
+/// Like [`unmark_on`], removing each name in `names` in order through a single [`local_cell::HostDir`]
+/// handle so callers removing multiple markers avoid scanning the directory twice.
+pub fn unmark_many_on(
+    local: &std::sync::Arc<local_cell::Host>,
+    dir: &Path,
+    names: &[&str],
+) -> Result<()> {
+    let opened = match local_cell::HostDir::new_on(local, dir) {
+        Ok(opened) => opened,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(failed(dir, "ending what a hand-over says", err)),
+    };
+    for name in names {
+        match opened.remove(name) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(failed(dir, "ending what a hand-over says", err)),
+        }
     }
+    Ok(())
 }
 
 /// Checks the version a record in JSON says, read before the rest of it, whatever that is.

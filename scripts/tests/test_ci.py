@@ -183,7 +183,7 @@ class Ci(unittest.TestCase):
         # Bazel clippy, unsharded Bazel madsim (20 fresh seeds + fuzz-madsim, no searches),
         # shuttle, and scripts with only unkernel, no coccinelle or redundant firecracker-lock;
         # no auxiliary lock/deny/proto/ops-examples/firecracker-series jobs, and no macOS, soak,
-        # fuzz, RPC latency, sim, musl, or object-stores (those run post-merge).
+        # fuzz, RPC latency, sim, or musl (those run post-merge).
         rust_pr = CI_MATRIX.compute("pull_request", ["crates/local_cell/src/lib.rs"])
         linux_by_name = {e["name"]: e for e in rust_pr["linux"]}
         self.assertEqual(
@@ -209,6 +209,19 @@ class Ci(unittest.TestCase):
         self.assertTrue(linux_by_name["madsim"]["madsim_targeted_regressions"])
         self.assertFalse(linux_by_name["madsim"]["free_disk"])
         self.assertFalse(rust_pr["save_cache"])
+        # The object stores' and KMSes' tests, where the daemon's crates or their own scripts change.
+        self.assertTrue(rust_pr["run_object_stores"])
+        for path, runs in [
+            ("crates/cladefsd/src/cells/leftovers.rs", True),
+            ("crates/extent_keys/src/kms/openbao.rs", True),
+            ("scripts/test-openbao.sh", True),
+            ("scripts/lib/rustfs.sh", True),
+            ("crates/cladefsd/README.md", False),
+            ("crates/spec_models/src/handover.rs", False),
+            ("tools/falsim/exploration.rs", False),
+        ]:
+            res = CI_MATRIX.compute("pull_request", [path])
+            self.assertEqual(res["run_object_stores"], runs, path)
         self.assertTrue(linux_by_name["shuttle"]["use_bazel"])
         self.assertTrue(linux_by_name["scripts"]["skip_cocci"])
         self.assertTrue(linux_by_name["scripts"]["skip_firecracker_lock"])
@@ -562,6 +575,10 @@ class Ci(unittest.TestCase):
         body = re.search(r"^if part unit; then\n(.*?)^fi$", TEST_SH.read_text(),
                          re.MULTILINE | re.DOTALL).group(1)
         self.assertIn("-slow", body)
+        # A PR runs the tests of cells moving between real daemons, slow as they are (#482).
+        build = (ROOT / "crates/cladefs/BUILD.bazel").read_text()
+        migration = re.search(r'^    "migration": \{.*$', build, re.MULTILINE).group(0)
+        self.assertNotIn("slow", migration)
         self.assertIn("--test_env=CLADEFS_UNIT_PROFILE=1", body)
 
         tmp = Path(tempfile.mkdtemp())
