@@ -1383,6 +1383,12 @@ impl<F> Uncommitted<F> {
         self.open.is_empty() && self.changes.is_empty() && !self.has_unnamed
     }
 
+    /// cladefs: whether what changed since the last commit, if anything, left no extent open: frees,
+    /// and the writes of extents freed since.
+    pub fn is_frees_alone(&self) -> bool {
+        self.open.is_empty() && !self.changes.is_empty()
+    }
+
     /// How many frees are staged in `changes` waiting for the next commit (board 14993).
     pub(crate) fn freed_count(&self) -> usize {
         self.freed_count

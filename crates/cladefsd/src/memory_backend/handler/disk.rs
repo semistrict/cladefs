@@ -1563,6 +1563,34 @@ impl Vm {
         Ok(())
     }
 
+    /// Has `answer` sent once the commits `device`'s guest was answered for so far are in `cell`
+    /// ([`window::Window::drain`]), by who flushes them: this thread goes on serving the VM.
+    #[cfg(target_os = "linux")]
+    pub(super) fn drain_answered(
+        &mut self,
+        device: &str,
+        cell: ImageSource,
+        answer: tokio::sync::oneshot::Sender<Result<u64, Errno>>,
+    ) {
+        let found = match cell.live_cell() {
+            Some(live) => self.disk_mut(device, live).map(|(_, disk)| (disk.id, disk.failed)),
+            None => Err(Errno::EROFS),
+        };
+        // Before any answer, as in `window_with_extra`.
+        drop(cell);
+        let refused = match (found, &self.committer) {
+            (Err(errno), _) => Err(errno),
+            (Ok((_, true)), _) => Err(Errno::EIO),
+            (Ok((disk, false)), Some(worker)) => {
+                return worker.flush.answer_once_flushed(disk, answer);
+            }
+            // No commit was ever queued.
+            (Ok((_, false)), None) => Ok(0),
+        };
+        // Its caller may be gone: none waits for the answer then.
+        let _ = answer.send(refused);
+    }
+
     /// Drains any remaining async commits blocking on the flush worker when the VM process has
     /// already gone (`self.gone == true`), harvesting final stats before `Disk::drop` logs them.
     #[cfg(target_os = "linux")]

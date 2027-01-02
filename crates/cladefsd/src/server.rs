@@ -216,6 +216,36 @@ impl cells::CellWriter for Connection {
             if let Some(image) = state? {
                 image.drain().await?;
             }
+            #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+            if self.is_disk()
+                && !self.is_read_only()
+                && let Some(open_cell) = self.cell()
+            {
+                self.drain_disk(Arc::clone(open_cell)).await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn bring_to_rest(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Errno>> + Send + '_>> {
+        Box::pin(async move {
+            // Given up with its caller: what is queued may wait for a disk in trouble for long.
+            cladefs_core::caller::until_gone(self.drain_pending())
+                .await
+                .ok_or(Errno::ECONNABORTED)??;
+            #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+            let is_disk = self.is_disk();
+            #[cfg(not(all(any(target_os = "linux", target_os = "macos"), not(madsim))))]
+            let is_disk = false;
+            if (is_disk || self.block_image().is_some())
+                && !self.is_read_only()
+                && !self.client_frees.load(Ordering::Acquire)
+                && let Some(open_cell) = self.cell()
+            {
+                open_cell.commit_image_frees().await?;
+            }
             Ok(())
         })
     }
@@ -388,6 +418,14 @@ pub(super) struct Connection {
     /// cladefs: the versions its VM process made ([`FORK_QUIESCENT`]), which alone it drops
     /// ([`FORK_DROP`], TASK-575).
     versions_made: SharedLock<Mutex<std::collections::BTreeSet<u64>>>,
+    /// Whether its VM process or its guest freed extents of its own since it last asked for a commit:
+    /// they are its to commit, never its image's with what that freed ([`CellWriter::bring_to_rest`]),
+    /// whose root may name them. Best effort, for a client that asks for one thing at a time: it is
+    /// clear beside a free uncommitted if a commit came between its being set and the free, or
+    /// failed. Such a client can commit the free itself, to the same end.
+    ///
+    /// [`CellWriter::bring_to_rest`]: cells::CellWriter::bring_to_rest
+    client_frees: AtomicBool,
     /// Whether its VM process is gone, and its cell goes once durable.
     closing: AtomicBool,
     /// Set once `peer.gone()` has confirmed the VM process exited so queued/deferred read-only
@@ -651,6 +689,7 @@ impl Connection {
                 if self.has_block_image() {
                     return Err(Errno::EBUSY);
                 }
+                self.client_frees.store(true, Ordering::Release);
                 let mut extents = std::iter::once(first).chain(rest.iter());
                 extents.try_for_each(|extent| open_cell.free(*extent))
             }
@@ -731,6 +770,7 @@ impl Connection {
                     }
                     image.drain().await?;
                 }
+                self.client_frees.store(false, Ordering::Release);
                 open_cell.commit(*root).await
             }
             Request::Commit { commit: Commit::Ordered, root } => {
@@ -743,6 +783,7 @@ impl Connection {
                     }
                     image.drain().await?;
                 }
+                self.client_frees.store(false, Ordering::Release);
                 open_cell.commit_ordered(*root).await
             }
             Request::Root => open_cell.root().map(|root| *payload = root),
@@ -1547,6 +1588,7 @@ mod malformed_ack_tests {
             dax_disk: tokio::sync::Mutex::new(None),
             block_image: Mutex::new(BlockImageSlot::None),
             versions_made: SharedLock::new("connection versions", Mutex::new(Default::default())),
+            client_frees: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             peer_gone: AtomicBool::new(false),
             ended: AtomicBool::new(false),

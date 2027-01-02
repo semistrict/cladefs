@@ -224,6 +224,7 @@ pub(super) async fn run_connection(
         #[cfg(all(target_os = "macos", not(madsim)))]
         dax_disk: tokio::sync::Mutex::new(None),
         versions_made: SharedLock::new("connection versions", Mutex::new(Default::default())),
+        client_frees: AtomicBool::new(false),
         closing: AtomicBool::new(false),
         peer_gone: AtomicBool::new(false),
         ended: AtomicBool::new(false),

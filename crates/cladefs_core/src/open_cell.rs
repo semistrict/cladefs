@@ -329,13 +329,15 @@ enum CommitRequest {
     AdmittedDisk,
     Commit(Commit),
     Barrier,
+    /// Of what a block image freed alone ([`OpenCell::commit_image_frees`]).
+    ImageFrees,
 }
 
 impl CommitRequest {
     fn level(self) -> &'static str {
         match self {
             Self::Commit(commit) => commit.level(),
-            Self::Barrier | Self::AdmittedDisk => Commit::Ordered.level(),
+            Self::Barrier | Self::AdmittedDisk | Self::ImageFrees => Commit::Ordered.level(),
         }
     }
 }
@@ -1762,6 +1764,11 @@ impl OpenCell {
     ) -> Result<()> {
         let committing = std::time::Instant::now();
         match capacity {
+            None if matches!(request, CommitRequest::ImageFrees) => {
+                if !admitted.local().commit_frees().await.map_err(errno)? {
+                    return Ok(());
+                }
+            }
             Some(cap) => {
                 admitted.local().commit_ordered_with_capacity(root, cap).await.map_err(errno)?
             }
@@ -1777,6 +1784,8 @@ impl OpenCell {
                 self.uploading()
             }
             CommitRequest::Barrier => self.within_lag().await,
+            // Told to nobody, and of no bytes: what comes after it waits for what it must.
+            CommitRequest::ImageFrees => self.uploading(),
             CommitRequest::Commit(Commit::Uploaded) => self.make_uploaded().await,
             CommitRequest::Commit(Commit::Ordered) if self.waits_for_wal() => {
                 self.make_wal_durable().await
@@ -1822,13 +1831,14 @@ impl OpenCell {
 
     /// cladefs: commits what the open cell's block image freed after its last commit, if it did: a
     /// `BlockDevice` frees what its new root no longer names once that root is committed, and leaves
-    /// the frees to its next commit. To call once the image is flushed and nothing writes it, before
-    /// what asks the cell to be at rest: a version, a checkpoint.
+    /// the frees to its next commit. To call once the image is flushed, before what asks the cell to
+    /// be at rest: a version, a checkpoint. Its guest may be writing it: while an extent is open,
+    /// it commits nothing, and the cell isn't at rest.
     pub async fn commit_image_frees(&self) -> Result<()> {
         if self.is_quiescent()? {
             return Ok(());
         }
-        self.commit_ordered(None).await
+        self.commit_request(None, None, CommitRequest::ImageFrees).await
     }
 
     /// cladefs: runs `then` once nothing is open, and none comes between: `EBUSY` with an extent

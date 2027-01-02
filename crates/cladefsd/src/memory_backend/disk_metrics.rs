@@ -256,4 +256,11 @@ impl LiveBackends {
     pub(crate) fn render_disk_metrics(&self, out: &mut String) {
         self.diagnostics.render(out);
     }
+
+    /// How many wait for a disk's queue ([`FlushShared::answer_once_flushed`]), each still there.
+    #[cfg(test)]
+    pub(crate) fn flush_waiters(&self) -> usize {
+        let workers = self.diagnostics.workers.lock().unwrap();
+        workers.iter().filter_map(Weak::upgrade).map(|worker| worker.waiting()).sum()
+    }
 }

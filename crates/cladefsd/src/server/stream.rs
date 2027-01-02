@@ -2030,6 +2030,7 @@ impl Backend for Connection {
             return Err(Errno::EROFS);
         }
         let open_cell = self.serving()?;
+        self.client_frees.store(true, Ordering::Release);
         extents.iter().try_for_each(|extent| open_cell.free(*extent))
     }
 
@@ -2083,6 +2084,7 @@ impl Backend for Connection {
             }
             return Ok(());
         }
+        self.client_frees.store(false, Ordering::Release);
         match commit {
             Commit::Uploaded => open_cell.commit(root).await,
             Commit::Ordered => open_cell.commit_ordered(root).await,

@@ -64,6 +64,20 @@ impl<D: Dir> LocalCell<D> {
         self.commit_locked(&committing, None, None).await
     }
 
+    /// cladefs: commits, ordered, the frees since the last commit, if they are all that changed, and
+    /// returns whether it did: with an extent open it commits nothing, as the commit would seal it,
+    /// under who is writing it, and no root would name it. Checked under the state's lock, as
+    /// [`LocalCell::commit_version`] checks.
+    pub async fn commit_frees(&self) -> Result<bool, Error> {
+        let committing = self.acquire_committing().await?;
+        let mut state = self.between_writes(&committing).await?;
+        if !state.uncommitted.is_frees_alone() {
+            return Ok(false);
+        }
+        self.commit_between_writes(&mut state, None, None)?;
+        Ok(true)
+    }
+
     /// Writes `slices` at offset 0 of `extent` and immediately orders a commit setting `root`
     /// (and optional `capacity`), holding `committing` and the write gate across both steps so no
     /// concurrent writer can interleave on `extent`.
@@ -259,6 +273,17 @@ impl<D: Dir> LocalCell<D> {
         capacity: Option<u64>,
     ) -> Result<(), Error> {
         let mut state = self.between_writes(committing).await?;
+        self.commit_between_writes(&mut state, root, capacity)
+    }
+
+    /// Commits, as [`LocalCell::commit_locked`] does, in `state`, which no write is in progress of
+    /// ([`LocalCell::between_writes`]).
+    fn commit_between_writes(
+        &self,
+        state: &mut State<D::File>,
+        root: Option<&[u8]>,
+        capacity: Option<u64>,
+    ) -> Result<(), Error> {
         let effective_capacity = match capacity {
             Some(target) => {
                 let block_size = self.block_size as u64;
@@ -273,7 +298,7 @@ impl<D: Dir> LocalCell<D> {
         state.space.check_capacity(effective_capacity)?;
         // Transient host I/O/resource failures in `commit_in` leave `state` consistent and
         // retryable (board 15015, hotbed question 666); non-transient failures fail the cell.
-        let committed = crate::upload::blocking(|| self.commit_in(&mut state, root, capacity));
+        let committed = crate::upload::blocking(|| self.commit_in(state, root, capacity));
         if let Err(error) = &committed
             && !is_transient_io(error)
         {

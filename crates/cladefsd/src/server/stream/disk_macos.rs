@@ -405,6 +405,11 @@ impl Connection {
         Ok(())
     }
 
+    /// Nothing to wait for: a commit is its cell's before its guest is answered.
+    pub(in crate::server) async fn drain_disk(&self, _: Arc<OpenCell>) -> Result<(), Errno> {
+        Ok(())
+    }
+
     pub(super) async fn disk_commit_dirty(
         &self,
         open_cell: Arc<OpenCell>,

@@ -192,6 +192,7 @@ impl<B: FlushTarget> FlushState<B> {
         self.unflushed_group.remove(&disk);
         self.cached_pending_discards.remove(&disk);
         self.outcomes.entry(disk).or_default().error.get_or_insert(error);
+        self.answer_flush_waiters(disk);
         for item in batch {
             self.recycle(memory, item.bytes);
         }
@@ -216,6 +217,9 @@ impl<B: FlushTarget> FlushState<B> {
         self.urgent_queued = 0;
         self.unflushed_group.clear();
         self.cached_pending_discards.clear();
+        for disk in self.flush_waiters.iter().map(|waiter| waiter.disk).collect::<Vec<_>>() {
+            self.answer_flush_waiters(disk);
+        }
     }
 }
 

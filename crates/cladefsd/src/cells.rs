@@ -66,12 +66,22 @@ pub(super) trait CellWriter: cell_table::Writer {
     /// Its cell, once open.
     fn cell(&self) -> Option<&Arc<OpenCell>>;
     /// Drains any buffered async commits already acknowledged to this writer's client (such as a
-    /// daemon-managed `BlockImage`'s coalesced `Ordered` flusher) into the open cell before a
-    /// control operation uploads, versions, forks, or quiesces the cell.
+    /// daemon-managed `BlockImage`'s coalesced `Ordered` flusher, or the queue of a VM's `F_DISK`)
+    /// into the open cell before a control operation uploads, versions, or quiesces the cell. What
+    /// the client changed and didn't commit stays so.
     fn drain_pending(
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Errno>> + Send + '_>> {
         Box::pin(std::future::ready(Ok(())))
+    }
+    /// Has the cell at rest, unless its client is writing, for a version of it: drains what is pending
+    /// ([`CellWriter::drain_pending`]), and commits what its image freed after its last commit
+    /// ([`OpenCell::commit_image_frees`]), which a client idle from then on never would.
+    /// `ECONNABORTED` once the call's caller gave up meanwhile.
+    fn bring_to_rest(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Errno>> + Send + '_>> {
+        self.drain_pending()
     }
     /// Sets its cell's capacity to `capacity` bytes (the control API's `ResizeCell`), as its user,
     /// a guest or the process, agrees.

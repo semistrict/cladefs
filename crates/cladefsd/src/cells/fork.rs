@@ -583,9 +583,14 @@ pub(super) async fn held_at_version(
 /// `work` is not begun for a caller that gave up meanwhile (`ECONNABORTED`, board 20058): it would
 /// come after what that caller asked next and was told done, dropping the version it was told made
 /// (`keep_last`), or sharing again one it was told is shared no more.
+///
+/// A writer's client may have been answered for what its cell has yet to get: only what is of the
+/// cell's state as of now, a version made, needs it `at_rest` ([`CellWriter::bring_to_rest`]). What
+/// is of its versions made before, such as no longer sharing one, goes by though its disk failed.
 pub(super) async fn with_cell_detailed<T>(
     daemon: &Arc<Daemon>,
     path: &Path,
+    at_rest: bool,
     work: impl AsyncFnOnce(&OpenCell) -> Result<T, CellError>,
 ) -> Result<T, CellError> {
     // Opened by its VM, or here for one yet to come, which hasn't gone on without what it lost.
@@ -598,7 +603,7 @@ pub(super) async fn with_cell_detailed<T>(
     };
     if let Some((writer, open_cell)) = writer_by_connection(daemon, path) {
         let done = match writer {
-            Some(writer) => match writer.drain_pending().await {
+            Some(writer) => match rested(&*writer, at_rest).await {
                 Ok(()) => {
                     drop(writer);
                     work(&open_cell).await
@@ -618,7 +623,7 @@ pub(super) async fn with_cell_detailed<T>(
     let held = match daemon.table.writer_or_hold_async(&cell_dir_key(path), CLOSE_WAIT).await? {
         cladefs_core::cell_table::Holding::Writer(writer) => {
             let open_cell = writer.cell().cloned().ok_or(Errno::EBUSY)?;
-            let done = match writer.drain_pending().await {
+            let done = match rested(&*writer, at_rest).await {
                 Ok(()) => {
                     drop(writer);
                     work(&open_cell).await
@@ -648,6 +653,14 @@ pub(super) async fn with_cell_detailed<T>(
     finish_here_detailed(here, done).await
 }
 
+/// Has `writer`'s cell at rest, if it is to be.
+async fn rested(writer: &dyn CellWriter, at_rest: bool) -> Result<(), Errno> {
+    match at_rest {
+        true => writer.bring_to_rest().await,
+        false => Ok(()),
+    }
+}
+
 /// Cuts an immutable version of the cell at `path` on `daemon` and waits until the bucket has
 /// uploaded and epoch-fenced (`states::count`) that exact cut ([`OpenCell::make_version_at`],
 /// [`OpenCell::uploaded_detailed`]).
@@ -657,7 +670,7 @@ pub(crate) async fn make_version(
     keep_last: Option<u32>,
 ) -> Result<u64, CellError> {
     if keep_last.is_none() {
-        return with_cell_detailed(daemon, &path, async |open_cell| {
+        return with_cell_detailed(daemon, &path, true, async |open_cell| {
             let (id, epoch) = open_cell.make_version_at(None).await.map_err(|err| {
                 error_of(format_args!("making a version of {}", path.display()), err)
             })?;
@@ -684,7 +697,7 @@ pub(crate) async fn make_version(
     let parent = bucket_cell::trace::Parent::current();
     let task = daemon.spawn(parent.around(cladefs_core::caller::inherit(async move {
         let _cleanup = cleanup;
-        with_cell_detailed(&d, &path, async |open_cell| {
+        with_cell_detailed(&d, &path, true, async |open_cell| {
             let (id, epoch) = open_cell.make_version_at(keep_last).await.map_err(|err| {
                 error_of(format_args!("making a version of {}", path.display()), err)
             })?;
@@ -721,7 +734,7 @@ pub(crate) async fn versions(
     }
     // PlaceCell fenced a foreign holder without opening its epoch. Only a writer can
     // recover that epoch and determine which version cuts survived.
-    with_cell_detailed(daemon, &path, async |cell| Ok(cell.versions()))
+    with_cell_detailed(daemon, &path, false, async |cell| Ok(cell.versions()))
         .await
         .map_err(|err| err.errno)
 }
@@ -763,7 +776,7 @@ pub(crate) async fn drop_versions(
     path: PathBuf,
     ids: BTreeSet<u64>,
 ) -> Result<(), CellError> {
-    with_cell_detailed(daemon, &path, async |open_cell| {
+    with_cell_detailed(daemon, &path, false, async |open_cell| {
         let dropped = open_cell.drop_versions(&ids).await;
         dropped
             .map_err(|err| error_of(format_args!("dropping versions of {}", path.display()), err))
@@ -778,7 +791,7 @@ pub(crate) async fn share_version(
     id: u64,
     shared: bool,
 ) -> Result<(), CellError> {
-    with_cell_detailed(daemon, &path, async |open_cell| {
+    with_cell_detailed(daemon, &path, false, async |open_cell| {
         let shared = open_cell.share_version(id, shared).await;
         shared.map_err(|err| {
             error_of(format_args!("sharing version {id} of {}", path.display()), err)
