@@ -1164,6 +1164,7 @@ impl PeerWalCell {
                 }
             } else {
                 last = exec_text(&made).to_owned();
+                Faults::replace_unbootable()?;
             }
             std::thread::sleep(Duration::from_millis(150));
         }
@@ -1343,6 +1344,7 @@ impl PeerWalCell {
                 deadline = Instant::now() + calm_limit;
             }
             last = format!("verify: {} take: {took}", exec_text(&verified));
+            Faults::replace_unbootable()?;
             std::thread::sleep(Duration::from_millis(200));
         }
         let msg = format!(
@@ -1392,6 +1394,43 @@ struct Faults {
 }
 
 impl Faults {
+    /// Replaces each host that could not boot, as its pod would be: Falsim's init leaves a node with
+    /// 127 that it can't set up. It comes back with an empty disk.
+    ///
+    /// That excuses nothing: what it held for a peer went with its daemon, in the crash before, and
+    /// what it held as a writer its peer must give, or [`Readback::DoubleLoss`] has to be proven.
+    fn replace_unbootable() -> Result<()> {
+        static REPLACED: AtomicU64 = AtomicU64::new(0);
+        let status = sim::call("status", json!({}))?;
+        for node in status["nodes"].as_array().context("the simulation names no nodes")? {
+            if let Some(name) = node["name"].as_str()
+                && name.starts_with("host-")
+                && node["exited"].as_bool() == Some(true)
+                && node["exit_code"].as_i64() == Some(127)
+            {
+                eprintln!("peer_wal_reachability: {name} can't boot: replaced");
+                let replaced = REPLACED.fetch_add(1, Ordering::Relaxed) + 1;
+                // A maximum is kept of each branch, which says how many branches needed it.
+                falsim_device::probe_max("peer_wal_unbootable_hosts_replaced", replaced);
+                sim::call("replace", json!({ "node": name }))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Waits until `host` serves.
+    fn wait_ready(hosts: &[Ipv4Addr], host: Ipv4Addr, limit: Duration) -> Result<()> {
+        let deadline = Instant::now() + limit;
+        loop {
+            check_panics(hosts)?;
+            match wait_host_ready(host, 1) {
+                Ok(()) => return Ok(()),
+                Err(err) => ensure!(Instant::now() < deadline, "after {limit:?}: {err}"),
+            }
+            Self::replace_unbootable()?;
+        }
+    }
+
     /// Each host's state, in the order of `hosts`: whether it is paused, and down, and its boots.
     fn hosts(status: &Value) -> Result<Vec<(String, bool, bool, u64)>> {
         let nodes = status["nodes"].as_array().context("the simulation names no nodes")?;
@@ -1431,7 +1470,7 @@ impl Faults {
             }
         }
         for &host in hosts {
-            wait_host_ready(host, 200)?;
+            Self::wait_ready(hosts, host, Duration::from_secs(30))?;
         }
         let status = sim::call("status", json!({}))?;
         self.boots = Self::hosts(&status)?.into_iter().map(|host| host.3).collect();
@@ -1561,10 +1600,7 @@ fn peer_wal_reachability() -> Result<()> {
     }
 
     // Phase 2, with the replacement pod on `host_a` for a backup peer.
-    while let Err(err) = wait_host_ready(host_a, 20) {
-        check_panics(&hosts)?;
-        ensure!(Instant::now() < deadline, "host-a never came back: {err}");
-    }
+    Faults::wait_ready(&hosts, host_a, Duration::from_secs(40))?;
     let mut room = PeerWalCell::create(&hosts, host_b, &acks, deadline)?;
     let id = room.id.clone();
     // Closes segments under the burst, so that their uploads make room on the peer. They may fail
@@ -1575,7 +1611,12 @@ fn peer_wal_reachability() -> Result<()> {
     );
     let (mut bursts, mut attempt, mut stopped) = (0, 0u64, None);
     while bursts < 2 {
-        faults.resume()?;
+        // Each burst adds to what is read back: enough of them were tried under faults by then.
+        if attempt < 6 {
+            faults.resume()?;
+        } else if !faults.calm {
+            faults.stop(&hosts)?;
+        }
         attempt += 1;
         let flags = format!(
             "--count 8 --blocks 384 --mode ordered --seed {} --tag room{attempt} --delay-ms 15",
