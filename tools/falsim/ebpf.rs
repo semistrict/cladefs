@@ -46,6 +46,12 @@ mod cladefs_direct_io_guard {
 
     // Linux include/uapi/linux/magic.h EXT4_SUPER_MAGIC.
     const EXT4_SUPER_MAGIC: u64 = 0xEF53;
+    // Linux include/linux/fs.h __FMODE_EXEC (`0x20`): set exclusively by kernel `do_open_execat`
+    // in `file->f_flags` on files opened for `execve` (e.g. `load_elf_binary` reading `/bin/mke2fs`
+    // or `/bin/debugfs` phdrs from Hotbed L0's ext4 rootfs in a forked `cladefsd` child before
+    // `sched_process_exec` untags the child TGID). `build_open_flags` strips `__FMODE_EXEC` on
+    // userspace `open(2)`.
+    const FMODE_EXEC: u32 = 0x20;
     // Allows tiny metadata markers (21 B `.unmade.new`, small key files) while failing any
     // buffered cell/WAL/cache read or write.
     const BUFFERED_IO_FAIL_MIN_BYTES: i64 = 512;
@@ -112,6 +118,12 @@ mod cladefs_direct_io_guard {
         let iocb: *const c_void = ctx.arg::<*const c_void>(0);
         let file: *const c_void =
             unsafe { core_read!(iocb, "kiocb", "ki_filp").unwrap_or(core::ptr::null()) };
+        if btf_field_exists!("file", "f_flags") {
+            let f_flags = unsafe { core_read!(file, "file", "f_flags", u32).unwrap_or(0) };
+            if (f_flags & FMODE_EXEC) != 0 {
+                return 0;
+            }
+        }
         let inode: *const c_void =
             unsafe { core_read!(file, "file", "f_inode").unwrap_or(core::ptr::null()) };
         let sb: *const c_void =
@@ -156,6 +168,8 @@ mod cladefs_kernel_detectors {
 
     // Linux include/uapi/linux/magic.h EXT4_SUPER_MAGIC.
     const EXT4_SUPER_MAGIC: u64 = 0xEF53;
+    // Linux include/linux/fs.h FMODE_EXEC (kernel `execve` binary/interpreter reads).
+    const FMODE_EXEC: u32 = 0x20;
 
     // Linux include/uapi/asm-generic/mman-common.h MADV_DONTNEED*.
     const MADV_DONTNEED: i32 = 4;
@@ -333,6 +347,12 @@ mod cladefs_kernel_detectors {
         let iocb: *const c_void = ctx.arg::<*const c_void>(0);
         let file: *const c_void =
             unsafe { core_read!(iocb, "kiocb", "ki_filp").unwrap_or(core::ptr::null()) };
+        if btf_field_exists!("file", "f_flags") {
+            let f_flags = unsafe { core_read!(file, "file", "f_flags", u32).unwrap_or(0) };
+            if (f_flags & FMODE_EXEC) != 0 {
+                return 0;
+            }
+        }
         let inode: *const c_void =
             unsafe { core_read!(file, "file", "f_inode").unwrap_or(core::ptr::null()) };
         let sb: *const c_void =

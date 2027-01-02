@@ -2310,7 +2310,8 @@ fn op_import_fuzz_step(st: &mut OracleState, rng: &mut ChaosRng, up: [bool; 2]) 
                 bucket_cell::buggify::falsim_device::probe("op_import_fuzz_mem_ok")
             }
             AgentReply::Ok(rc, out) => {
-                if (rc == 98 && !out.contains("ETIMEDOUT")) || is_hard_corruption(&out) {
+                let transient = is_transient_block_op_error(&out);
+                if (rc == 98 && !transient) || is_hard_corruption(&out) {
                     chaos_fail("import_mem_corrupt", &format!("h{host} rc={rc}: {out}"));
                 }
                 bucket_cell::buggify::falsim_device::probe("op_import_fuzz_mem_err");

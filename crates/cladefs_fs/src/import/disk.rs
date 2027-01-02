@@ -52,8 +52,6 @@ use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
-#[cfg(not(madsim))]
-use std::os::unix::fs::FileExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -483,8 +481,9 @@ pub struct DiskImporter {
     kept: BTreeMap<Vec<u8>, Option<Metadata>>,
     /// Reusable read buffer for tar entries.
     chunk: Box<[u8]>,
-    /// Append-only spill file storing non-zero regular file chunks from tar streams.
-    spill: Option<File>,
+    /// Append-only spill file storing non-zero regular file chunks from tar streams, bypassing the
+    /// host OS page cache (`O_DIRECT` / `F_NOCACHE`).
+    spill: Option<SpillFile>,
     spill_len: u64,
     /// Cumulative logical regular-file bytes accepted across tar layers, bounded by
     /// `max_spill_bytes` so all-zero tar bombs cannot bypass the spill budget (board 15283).
@@ -600,12 +599,13 @@ impl DiskImporter {
     }
 
     /// Opens a single-layer tar archive file with `O_NONBLOCK` and `fstat` regular-file
-    /// verification (board 15614) and applies it.
+    /// verification (board 15614), enables page-cache bypass, and applies it.
     fn apply_layer_file(&mut self, source: &Path) -> Result<(), Error> {
         let (file, _) = super::open_regular_file(source, false)
             .with_context(|| format!("opening layer {}", source.display()))
             .map_err(Error::new)?;
-        self.apply_layer(file)
+        let reader = super::DirectFileReader::new(file, source).map_err(Error::new)?;
+        self.apply_layer(reader)
     }
 
     /// Applies every layer of `image` in order, verifying each layer's SHA-256 digest before and
@@ -956,7 +956,7 @@ impl DiskImporter {
                 let spill_offset = self.spill_len;
                 let spill = open_spill_file(&self.scratch, &mut self.spill)?;
                 spill
-                    .write_all(&self.chunk[run.start..run.end])
+                    .append(&self.chunk[run.start..run.end])
                     .context("writing regular file data to spill file")?;
                 self.spill_len = next_spill;
                 let logical_offset = offset + run.start as u64;
@@ -1433,7 +1433,7 @@ impl DiskImporter {
                     };
                     let val_path = val_dir.join(format!("v{ea_val_index}"));
                     ea_val_index += 1;
-                    std::fs::write(&val_path, val)
+                    super::write_file_direct(&val_path, val)
                         .with_context(|| format!("writing xattr value {}", val_path.display()))?;
                     let val_path_str = val_path.to_str().ok_or_else(|| {
                         anyhow::Error::new(Errno::ENOTSUP)
@@ -1514,17 +1514,12 @@ impl DiskImporter {
             bucket_cell::buggify::probe("import_ext4_debugfs");
             let debugfs = find_tool("debugfs")?;
             let cmd_path = self.scratch.path().join("debugfs.cmd");
-            let mut cmd_file = File::options()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&cmd_path)
-                .with_context(|| format!("creating {}", cmd_path.display()))?;
+            let mut script = String::new();
             for line in &debugfs_cmds {
-                cmd_file.write_all(line.as_bytes()).context("writing debugfs script")?;
+                script.push_str(line);
             }
-            cmd_file.flush().context("flushing debugfs script")?;
-            drop(cmd_file);
+            super::write_file_direct(&cmd_path, script.as_bytes())
+                .with_context(|| format!("writing {}", cmd_path.display()))?;
 
             let mut spawn = Spawn::new(&debugfs);
             spawn.command().arg("-w").arg("-f").arg(&cmd_path).arg(image_path);
@@ -1742,8 +1737,9 @@ impl DiskImporter {
                 Ok(())
             }
             FileData::HostFile { path, size } => {
-                let (mut f, _) = super::open_regular_file(path, true)
+                let (raw, _) = super::open_regular_file(path, true)
                     .with_context(|| format!("opening {}", path.display()))?;
+                let mut f = super::DirectFileReader::new(raw, path)?;
                 let mut remaining = *size;
                 while remaining > 0 {
                     let want = (remaining as usize).min(io_buf.len());
@@ -1828,27 +1824,131 @@ fn validate_raw_image_source(
     Ok(())
 }
 
-/// Lazily creates and returns the append-only scratch spill file inside `scratch`.
-fn open_spill_file<'a>(
-    scratch: &ScratchDir,
-    slot: &'a mut Option<File>,
-) -> anyhow::Result<&'a mut File> {
-    if slot.is_none() {
-        let spill_path = scratch.path().join("spill.bin");
+/// Append-only scratch spill file that keeps all disk I/O `DIRECT_BLOCK`-aligned and bypasses the
+/// host OS page cache (`O_DIRECT` / `F_NOCACHE`), buffering only the single incomplete trailing
+/// block (`< DIRECT_BLOCK` bytes) in memory so no `set_len` or read-modify-write is needed.
+struct SpillFile {
+    file: File,
+    flushed_len: u64,
+    len: u64,
+    tail: bucket_cell::direct::Buffer,
+}
+
+impl SpillFile {
+    fn create(path: &Path) -> anyhow::Result<Self> {
         let file = File::options()
             .read(true)
             .write(true)
             .create_new(true)
-            .open(&spill_path)
-            .with_context(|| format!("creating {}", spill_path.display()))?;
-        *slot = Some(file);
+            .open(path)
+            .with_context(|| format!("creating {}", path.display()))?;
+        super::bypass_disk_page_cache(&file, path)?;
+        Ok(Self {
+            file,
+            flushed_len: 0,
+            len: 0,
+            tail: bucket_cell::direct::Buffer::new(bucket_cell::direct::DIRECT_BLOCK as usize),
+        })
+    }
+
+    fn append(&mut self, mut bytes: &[u8]) -> std::io::Result<()> {
+        use std::os::unix::fs::FileExt as _;
+        let block = bucket_cell::direct::DIRECT_BLOCK as usize;
+        let mut tail_len = (self.len - self.flushed_len) as usize;
+        while !bytes.is_empty() {
+            if tail_len > 0 || bytes.len() < block {
+                let take = bytes.len().min(block - tail_len);
+                self.tail.bytes_mut()[tail_len..tail_len + take].copy_from_slice(&bytes[..take]);
+                tail_len += take;
+                self.len += take as u64;
+                bytes = &bytes[take..];
+                if tail_len == block {
+                    self.file.write_all_at(self.tail.bytes(), self.flushed_len)?;
+                    self.flushed_len += block as u64;
+                    tail_len = 0;
+                }
+            } else {
+                let whole = (bytes.len() / block) * block;
+                let chunk_cap = super::DIRECT_READ_CHUNK;
+                let mut buf = bucket_cell::direct::Buffer::new(whole.min(chunk_cap));
+                let mut pos = 0usize;
+                while pos < whole {
+                    let take = (whole - pos).min(chunk_cap);
+                    let dst = &mut buf.bytes_mut()[..take];
+                    dst.copy_from_slice(&bytes[pos..pos + take]);
+                    self.file.write_all_at(dst, self.flushed_len)?;
+                    self.flushed_len += take as u64;
+                    self.len += take as u64;
+                    pos += take;
+                }
+                bytes = &bytes[whole..];
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(
+        not(any(test, all(target_os = "linux", not(madsim)))),
+        allow(dead_code, reason = "used on non-madsim Linux and proptests")
+    )]
+    fn read_exact_at(&self, mut out: &mut [u8], mut off: u64) -> std::io::Result<()> {
+        let end = off.checked_add(out.len() as u64).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "spill read overflow")
+        })?;
+        if end > self.len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "spill read past end of written data",
+            ));
+        }
+        let block = bucket_cell::direct::DIRECT_BLOCK;
+        if off < self.flushed_len {
+            let disk_end = end.min(self.flushed_len);
+            let chunk_cap = super::DIRECT_READ_CHUNK as u64;
+            let mut buf = bucket_cell::direct::Buffer::new(chunk_cap as usize);
+            while off < disk_end {
+                let aligned_start = (off / block) * block;
+                let max_aligned_end = aligned_start.saturating_add(chunk_cap).min(self.flushed_len);
+                let want_end = disk_end.min(max_aligned_end);
+                let aligned_end = want_end.div_ceil(block) * block;
+                let aligned_len = (aligned_end - aligned_start) as usize;
+                super::read_exact_aligned_at(
+                    &self.file,
+                    &mut buf.bytes_mut()[..aligned_len],
+                    aligned_start,
+                )?;
+                let skip = (off - aligned_start) as usize;
+                let take = (want_end - off) as usize;
+                out[..take].copy_from_slice(&buf.bytes()[skip..skip + take]);
+                out = &mut out[take..];
+                off = want_end;
+            }
+        }
+        if !out.is_empty() {
+            let skip = (off - self.flushed_len) as usize;
+            let take = out.len();
+            out.copy_from_slice(&self.tail.bytes()[skip..skip + take]);
+        }
+        Ok(())
+    }
+}
+
+/// Lazily creates and returns the append-only scratch spill file inside `scratch`.
+fn open_spill_file<'a>(
+    scratch: &ScratchDir,
+    slot: &'a mut Option<SpillFile>,
+) -> anyhow::Result<&'a mut SpillFile> {
+    if slot.is_none() {
+        let spill_path = scratch.path().join("spill.bin");
+        *slot = Some(SpillFile::create(&spill_path)?);
     }
     Ok(slot.as_mut().expect("spill initialized above"))
 }
 
 /// Streams only non-zero `block_size` runs of a sparse image file into `BlockDevice` (opened with
-/// [`DISK_MAX_EXTENT_BLOCKS`]), jumping over holes via `SEEK_DATA`/`SEEK_HOLE` and advising
-/// `POSIX_FADV_DONTNEED` after each chunk so the import does not bloat the host OS page cache.
+/// [`DISK_MAX_EXTENT_BLOCKS`]), jumping over holes via `SEEK_DATA`/`SEEK_HOLE` and bypassing the
+/// host OS page cache (`O_DIRECT` on Linux, `F_NOCACHE` on macOS) so large disk imports stay
+/// within the daemon's single memory budget (TASK-433).
 ///
 /// The image file's size (`file_len`) may be smaller than `disk_size` (e.g., importing a 320 MiB
 /// raw image into a 1 GiB disk cell); the trailing `file_len..disk_size` range stays a sparse
@@ -1883,19 +1983,9 @@ fn stream_sparse_image_to_block_device(
     }
     blocks.resize(disk_size).context("sizing block device")?;
 
+    super::bypass_disk_page_cache(&file, image_path)?;
     let fd = file.as_raw_fd();
-    #[cfg(target_os = "macos")]
-    {
-        // Bypass the macOS page cache so streaming large raw images stays within the daemon's
-        // host memory budget (matching `bucket_cell::direct` / `local_cell::dir`, review 301 #1770).
-        // SAFETY: `fd` is an open regular file descriptor owned by `file`.
-        if unsafe { libc::fcntl(fd, libc::F_NOCACHE, 1) } != 0 {
-            let err = std::io::Error::last_os_error();
-            return Err(anyhow::Error::new(err)
-                .context(format!("setting F_NOCACHE on disk image {}", image_path.display())));
-        }
-    }
-    let mut buf = vec![0u8; STREAM_CHUNK];
+    let mut buf = bucket_cell::direct::Buffer::new(STREAM_CHUNK);
     let mut pos = 0u64;
     while pos < file_len {
         let Some((data_start, data_end)) = next_data_range(fd, pos, file_len)? else {
@@ -1905,23 +1995,11 @@ fn stream_sparse_image_to_block_device(
         let aligned_end = data_end.div_ceil(block_size).saturating_mul(block_size).min(file_len);
         let mut off = aligned_start;
         while off < aligned_end {
-            let len = ((aligned_end - off) as usize).min(buf.len());
-            file.read_exact_at(&mut buf[..len], off)
+            let len = ((aligned_end - off) as usize).min(STREAM_CHUNK);
+            let slice = &mut buf.bytes_mut()[..len];
+            super::read_exact_aligned_at(&file, slice, off)
                 .with_context(|| format!("reading disk image at {off}"))?;
-            // Best-effort advisory hint to drop image pages from the host OS page cache;
-            // failure does not affect correctness.
-            // SAFETY: `fd` is an open regular file descriptor; `POSIX_FADV_DONTNEED` is an
-            // advisory hint with no memory safety requirements.
-            #[cfg(target_os = "linux")]
-            let _advised = unsafe {
-                libc::posix_fadvise(
-                    fd,
-                    off as libc::off_t,
-                    len as libc::off_t,
-                    libc::POSIX_FADV_DONTNEED,
-                )
-            };
-            for (at, run) in runs_of_zeros(&buf[..len], block_size as usize) {
+            for (at, run) in runs_of_zeros(slice, block_size as usize) {
                 match run {
                     PageRun::Zeros(_) => {}
                     PageRun::Data(bytes) => {
@@ -2356,3 +2434,84 @@ fn write_tar_member_header(
 
 #[cfg(test)]
 mod proptests;
+
+#[cfg(test)]
+mod direct_io_tests {
+    use super::*;
+
+    #[test]
+    fn spill_file_direct_io_appends_and_reads_across_block_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spill.bin");
+        let mut spill = SpillFile::create(&path).unwrap();
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd as _;
+            let is_direct = super::super::bypass_disk_page_cache(&spill.file, &path).unwrap();
+            // SAFETY: `spill.file` owns a valid open descriptor.
+            let flags = unsafe { libc::fcntl(spill.file.as_raw_fd(), libc::F_GETFL) };
+            assert!(flags >= 0);
+            if is_direct {
+                assert_ne!(flags & libc::O_DIRECT, 0, "ext4/disk spill file must use O_DIRECT");
+            }
+        }
+
+        // Append sizes that exercise: tail-only, crossing first 4 KiB block, multi-block direct
+        // chunk, and trailing partial tail.
+        let mut expected = Vec::new();
+        for (i, len) in [17usize, 4090, 9, 4096, 131_072, 123, 8192, 513].into_iter().enumerate() {
+            let chunk: Vec<u8> = (0..len).map(|j| ((i * 37 + j * 13 + 5) & 0xff) as u8).collect();
+            spill.append(&chunk).unwrap();
+            expected.extend_from_slice(&chunk);
+        }
+
+        // Verify full read and several unaligned/cross-boundary slices (including disk+tail).
+        let mut full = vec![0u8; expected.len()];
+        spill.read_exact_at(&mut full, 0).unwrap();
+        assert_eq!(full, expected);
+
+        for (off, len) in [
+            (0usize, 17usize),
+            (13, 4096),
+            (4095, 2),
+            (expected.len() - 600, 600),
+            (expected.len() - 100, 100),
+            (expected.len(), 0),
+        ] {
+            let mut got = vec![0u8; len];
+            spill.read_exact_at(&mut got, off as u64).unwrap();
+            assert_eq!(got, &expected[off..off + len], "mismatch at off={off} len={len}");
+        }
+
+        let mut past = [0u8; 4];
+        let err = spill.read_exact_at(&mut past, expected.len() as u64).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn direct_file_reader_handles_empty_subblock_aligned_and_multiblock_files() {
+        let dir = tempfile::tempdir().unwrap();
+        for len in [0usize, 1, 784, 4095, 4096, 4097, 65_536, 70_000] {
+            let path = dir.path().join(format!("sample-{len}.bin"));
+            let data: Vec<u8> = (0..len).map(|i| ((i * 29 + 3) & 0xff) as u8).collect();
+            #[cfg(all(target_os = "linux", not(madsim)))]
+            super::super::write_file_direct(&path, &data).unwrap();
+            #[cfg(not(all(target_os = "linux", not(madsim))))]
+            std::fs::write(&path, &data).unwrap();
+
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), len as u64);
+
+            let (raw, _) = super::super::open_regular_file(&path, false).unwrap();
+            let mut reader = super::super::DirectFileReader::new(raw, &path).unwrap();
+            let mut first = Vec::new();
+            reader.read_to_end(&mut first).unwrap();
+            assert_eq!(first, data, "first read mismatch for len={len}");
+
+            reader.rewind();
+            let mut second = Vec::new();
+            reader.read_to_end(&mut second).unwrap();
+            assert_eq!(second, data, "rewound read mismatch for len={len}");
+        }
+    }
+}
