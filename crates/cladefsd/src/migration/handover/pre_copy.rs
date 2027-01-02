@@ -143,11 +143,6 @@ pub(super) fn take(d: &Daemon, cell: CellId, key: Key) -> Option<Scratch> {
     scratch.remove(&cell)
 }
 
-/// Whether the directory at `path` is one a live copy of `cell` has.
-pub(super) fn has(d: &Daemon, cell: CellId, path: &Path) -> bool {
-    d.migrations.pre_copy.scratch.lock().unwrap().get(&cell).is_some_and(|s| s.path == path)
-}
-
 async fn forget(d: &Daemon, cell: CellId, key: Key) {
     if let Some(scratch) = take(d, cell, key) {
         discard(d, cell, &scratch.path).await;
@@ -309,12 +304,11 @@ fn fingerprint(path: &str, offset: u64, bytes: &[u8]) -> Key {
 }
 
 pub(super) struct Have {
-    pub(super) live: bool,
     keys: HashSet<Key>,
 }
 impl Have {
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-    pub(super) fn decode(bytes: &[u8], live: bool) -> Result<Self, Status> {
+    pub(super) fn decode(bytes: &[u8]) -> Result<Self, Status> {
         let (keys, rest) = bytes.as_chunks::<32>();
         if !rest.is_empty() || bytes.len() > MAX_HAVE {
             return Err(invalid());
@@ -323,7 +317,7 @@ impl Have {
         if unique.len() != keys.len() {
             return Err(invalid());
         }
-        Ok(Self { live, keys: unique })
+        Ok(Self { keys: unique })
     }
     pub(super) fn matches(&self, msg: &MigrateFileRequest) -> bool {
         !msg.bytes.is_empty()
@@ -427,7 +421,7 @@ mod tests {
             }
             bytes.resize(if oversized { MAX_HAVE + 32 } else { bytes.len() + extra }, 0);
             let valid = !oversized && extra == 0 && (!duplicate || count < 2);
-            prop_assert_eq!(Have::decode(&bytes, true).is_ok(), valid);
+            prop_assert_eq!(Have::decode(&bytes).is_ok(), valid);
         }
     }
 }

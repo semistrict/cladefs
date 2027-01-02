@@ -827,7 +827,7 @@ pub(crate) async fn read(d: &Arc<Daemon>, req: ReadCellTailRequest) -> Result<Ta
     }
     let cell = CellId { tenant: req.tenant, id: req.cell };
     let path = cells::managed_cell_dir(d, cell).await.map_err(errno)?;
-    let have = Have::decode(&req.have, req.live)?;
+    let have = Have::decode(&req.have)?;
     let b = daemon_bucket_on(d).map_err(errno)?;
     let (mut revoked, mut offered) = (None, None);
     let hold = if req.live {
