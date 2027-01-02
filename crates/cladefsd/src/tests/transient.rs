@@ -2151,9 +2151,9 @@ fn pause_failpoint(name: &str) -> (std::sync::mpsc::Receiver<()>, std::sync::mps
     (entered_rx, release_tx)
 }
 
-/// What a hand-over knows its cell by, offered after `swaps` writes of its head, with `index` of what
-/// its bucket lacks.
-fn hand_over(swaps: u64, index: Option<local_cell::CellIndex>) -> crate::disks::HandOver {
+/// What a hand-over knows its cell by, offered after `swaps` writes of its head, with `index`, at its
+/// source, of what of it is on the disk.
+fn hand_over(swaps: u64, index: Option<local_cell::Index>) -> crate::disks::HandOver {
     crate::disks::HandOver { plan: [0x11; 32], swaps, digest: [0x22; 32], index }
 }
 
@@ -2172,7 +2172,7 @@ fn offered(
         let offered = live.offer().await.unwrap().stand();
         let head = offered.head.clone().expect("a persistent cell has a head");
         let offer = bucket_cell::head::handover::Offer::of(&head).expect("live offer");
-        let over = hand_over(offer.swaps, offered.index.clone());
+        let over = hand_over(offer.swaps, Some(offered.index.clone()));
         let pool = daemon.disk_pool().expect("disk pool");
         pool.set(live.cell(), path, CopyState::Offered(Arc::new(over)));
         (offer, offered)
@@ -2223,8 +2223,7 @@ fn drain_withdraws_standing_offered_copy_and_uploads_local_commits() {
     guest.commit_ordered(None).unwrap();
     drop(guest);
     let (old_offer, what) = offered(daemon, &path);
-    let index = what.index.expect("a persistent cell's index");
-    assert!(!index.segments.is_empty(), "the offer must say what commit 2 is in: {index:?}");
+    assert!(!what.index.is_empty(), "the offer must say what commit 2 is in: {what:?}");
     let head_before = what.head.expect("a persistent cell's head");
     bucket.proxy.set_mode(Mode::Serve);
     assert_eq!(

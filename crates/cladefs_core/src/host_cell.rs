@@ -503,12 +503,12 @@ impl Opened {
         // `local` is still open so final uploads finish, then close `local` asynchronously so
         // `LocalCell::drop` never blocks an async worker thread.
         local.closing();
-        uploader.close().await;
+        uploader.stop().await;
         // Its maker, answered already, isn't told: its host remembers what it lost.
-        if let Err(err) = local.close_without().await {
+        if let Err(err) = local.close_having(uploader.kept_through()).await {
             log::error!("cladefs: closing an extent store: {err:#}");
         }
-        drop((local, bucket));
+        drop((local, bucket, uploader));
     }
 
     /// cladefs: its close ([`Opened::close`]), the cell marked closing now, so that an opening of
@@ -977,42 +977,6 @@ fn in_copy_at(path: &Path, keeping: upload::Options) -> upload::Options {
     upload::Options { copy: Some(copies::at(path)), ..keeping }
 }
 
-/// Opens the cell directory at `path` on `host`, dropping its WAL if another writer diverged.
-pub async fn take_on(
-    host: &crate::Host,
-    path: &Path,
-    keeping: upload::Options,
-) -> Result<Opened, Failure> {
-    take_with_head_on(host, path, keeping, None).await
-}
-
-/// Like [`take_on`], forwarding an already-fetched [`bucket_cell::head::Read`] on the initial
-/// open attempt (board 15702).
-pub async fn take_with_head_on(
-    host: &crate::Host,
-    path: &Path,
-    keeping: upload::Options,
-    initial_head: Option<bucket_cell::head::Read>,
-) -> Result<Opened, Failure> {
-    match open_with_head_on(host, path, keeping.clone(), initial_head).await {
-        Err(Failure::Bucket(bucket_cell::Error::Diverged)) => {
-            let recovering = host_fs::blocking_async(|| -> Result<_, Failure> {
-                let mut recovering = local_cell::recover_host_on(host.local(), path)?;
-                log::warn!(
-                    "cladefs: dropping {}'s write-ahead log: another writer moved cell {} past it",
-                    path.display(),
-                    recovering.cell()
-                );
-                recovering.drop_wal()?;
-                Ok(recovering)
-            })
-            .await?;
-            opened_on(host, recovering, in_copy_at(path, keeping), InitialHead::None).await
-        }
-        opened => opened,
-    }
-}
-
 fn next_holder() -> u64 {
     loop {
         let holder: u64 = node_local::sim_random_u64().unwrap_or_else(rand::random);
@@ -1310,13 +1274,13 @@ pub(crate) async fn fork_ephemeral_from(
             .map_err(|err| not_begun(path, err))?;
         // Before its head is there, which names this directory, as no one else's does.
         making.owns(UnmadeHead::Untaken);
-        let (checkpoint, ring) = uploader
+        uploader
             .forked_ephemeral(child, base.kind, inheriting, on)
             .await
             .map_err(|err| fork_failure(cell, err))?;
         host_fs::blocking_async(|| -> anyhow::Result<()> {
             making
-                .fill_ephemeral(&checkpoint, ring.try_encrypting()?, prepare)
+                .fill(prepare)
                 .with_context(|| format!("forking to ephemeral cell {cell}: its cell directory"))
         })
         .await?;
@@ -1380,14 +1344,12 @@ pub async fn create_ephemeral_unmade_on(
         let making = MakingDir::begin(host.local(), path, described).map_err(creating)?;
         // Before its head is there, as a fork's.
         making.owns(UnmadeHead::Untaken);
-        let (checkpoint, ring, ring_hold) = upload::create_standalone_ephemeral(
-            &*bucket, &runtime, cell, capacity, owner, kind, on,
-        )
-        .await?;
+        let (ring, ring_hold) =
+            upload::create_standalone_ephemeral(&bucket, &runtime, cell, owner, kind, on).await?;
         let local = host_fs::blocking_async(|| -> anyhow::Result<LocalCell<HostDir>> {
-            making.fill_ephemeral(&checkpoint, ring.try_encrypting()?, |_| Ok(())).with_context(
-                || format!("creating standalone ephemeral cell {cell}: its cell directory"),
-            )?;
+            making.fill(|_| Ok(())).with_context(|| {
+                format!("creating standalone ephemeral cell {cell}: its cell directory")
+            })?;
             let opening = local_cell::EphemeralOpening {
                 parent: None,
                 keys: ring,
@@ -1454,27 +1416,19 @@ pub async fn open_ephemeral_on(
     // incarnation, deleted/abandoned, or persistent; and a directory that isn't the one the
     // cell is in, which a hand-over left or staged.
     let my_inc = crate::ephemeral_host::incarnation_on(host);
-    let head = bucket_cell::head::get(&*bucket, cell).await?;
-    match head {
-        None => {
-            return Err(Failure::from(anyhow::Error::new(Errno::ESTALE)));
-        }
-        Some(head) if head.deleted() => {
-            return Err(Failure::from(anyhow::Error::new(Errno::ESTALE)));
-        }
-        Some(head)
-            if head.copy != Some(copies::at(path)) || head.ephemeral_owner != Some(my_inc) =>
-        {
-            return Err(Failure::from(anyhow::Error::new(Errno::EBUSY)));
-        }
-        Some(_) => {}
+    let head = match bucket_cell::head::get(&*bucket, cell).await? {
+        Some(head) if !head.deleted() => head,
+        _ => return Err(Failure::from(anyhow::Error::new(Errno::ESTALE))),
+    };
+    if head.copy != Some(copies::at(path)) || head.ephemeral_owner != Some(my_inc) {
+        return Err(Failure::from(anyhow::Error::new(Errno::EBUSY)));
     }
     let runtime = crate::bucket::runtime_on(host)?;
     let held = (keeping.cache.clone(), keeping.held.clone());
     let opened = upload::open_ephemeral_cancellable(
         recovering,
         options(),
-        bucket.clone(),
+        (bucket.clone(), head),
         &runtime,
         held,
         crate::caller::cancelled(),

@@ -426,14 +426,8 @@ impl Connection {
                 return Err(err);
             }
         };
-        let flushed = open_cell.clone();
-        let flushing_daemon = Arc::clone(self.daemon());
-        self.start_behind(move |stopped| flush_behind(flushing_daemon, flushed, stopped));
         let cell = open_cell.cell();
         let ephemeral = open_cell.is_ephemeral();
-        if !read_only {
-            open_cell.answers_for_commits();
-        }
         self.read_only.store(read_only, Ordering::Release);
         opening.opened(&resolved, open_cell, hold);
         // Recorded once per connection when OPEN succeeds; `Opening` ensures OPEN succeeds at most once.

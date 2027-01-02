@@ -6,7 +6,7 @@
 //!
 //! A cell's state is in memory alone, and its files say nothing of it. So a cell that closes before
 //! its bucket has all of it leaves this index of its files with its host, by which its next opening
-//! there finds them ([`crate::Host::index_of`]); and a hand-over to another host gives it with the
+//! there finds them ([`crate::Host::keep_index`]); and a hand-over to another host gives it with the
 //! files. Without one, whatever a directory holds is nothing.
 
 use super::punch::MAX_PUNCHED_EXTENTS;
@@ -89,19 +89,6 @@ impl Index {
         }
     }
 
-    /// Whether the file at `path`, in the cell's directory, is one of those it has.
-    pub fn has(&self, path: &str) -> bool {
-        let Some((kind, number)) = file_at(path) else { return false };
-        match (self, kind) {
-            (Self::Kept(index), SEGMENTS) => index.segments.binary_search(&number).is_ok(),
-            (Self::Kept(index), EXTENTS) => index.extents.binary_search(&number).is_ok(),
-            (Self::Ephemeral(index), SEGMENTS) => {
-                index.extents.iter().any(|run| run.segment == number)
-            }
-            _ => false,
-        }
-    }
-
     /// The paths of the files it has, in `cell`'s directory.
     pub fn files(&self, cell: u64) -> BTreeSet<String> {
         let segment = |&number: &u64| segment_path(SegmentId { cell, number });
@@ -111,7 +98,8 @@ impl Index {
                 segments.iter().map(segment).chain(own).collect()
             }
             Self::Ephemeral(index) => {
-                index.extents.iter().map(|run| segment(&run.segment)).collect()
+                let segments: BTreeSet<u64> = index.extents.iter().map(|run| run.segment).collect();
+                segments.iter().map(segment).collect()
             }
         }
     }
@@ -122,13 +110,20 @@ impl Index {
     }
 }
 
-/// The kind and the number of the file at `path` in a cell's directory, if it is one of a cell's.
-#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-fn file_at(path: &str) -> Option<(&'static str, u64)> {
-    let mut parts = path.split('/');
-    let kind = parts.next().and_then(|kind| KINDS.into_iter().find(|&of| of == kind))?;
-    let (_cell, name) = (parts.next()?, parts.next()?);
-    parts.next().is_none().then(|| parse_number(name)).flatten().map(|number| (kind, number))
+/// Whether the file at `path`, in a cell's directory, goes with the cell to another host: of its data,
+/// what `files`, its index's, has ([`Index::files`]), or, of a cell that goes on meanwhile, every file
+/// framed; and whatever else there is, as what it was forked from.
+pub fn handed_over(path: &str, files: Option<&BTreeSet<String>>) -> bool {
+    let Some((kind, rest)) = path.split_once('/').filter(|(kind, _)| KINDS.contains(kind)) else {
+        return true;
+    };
+    match files {
+        Some(files) => files.contains(path),
+        None => {
+            let number = rest.split_once('/').and_then(|(_cell, name)| parse_number(name));
+            [SEGMENTS, EXTENTS].contains(&kind) && number.is_some()
+        }
+    }
 }
 
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
@@ -229,6 +224,7 @@ impl<D: Dir> LocalCell<D> {
 
     /// [`LocalCell::index`], of a cell that may be closing, which nothing changes.
     pub(super) async fn indexed(&self) -> Result<Index, Error> {
+        failpoint!("cell::indexing");
         // One closes at a time: those filled since the last commit, and then the open one.
         while self.start_close_for_upload(false).await? {}
         self.wait_framed().await?;

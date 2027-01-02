@@ -134,8 +134,8 @@ pub(crate) struct HandOver {
     /// The digest of what the target is to have: what the cell is, its index, and the directory's
     /// files.
     pub digest: [u8; 32],
-    /// What the files hold that the cell's bucket lacks: none of an ephemeral cell's, which say it.
-    pub index: Option<local_cell::CellIndex>,
+    /// At its source, what of the cell is in the directory's files. Its target has it there.
+    pub index: Option<local_cell::Index>,
 }
 
 /// What a [`CellReservation`] is for.

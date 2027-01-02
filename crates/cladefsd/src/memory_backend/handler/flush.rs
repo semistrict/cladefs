@@ -36,8 +36,7 @@ pub(super) const DISK_COMMIT_HEADROOM_MARGIN: u64 = (2 * MAX_QUEUED_DISK_COMMIT_
 
 /// Maximum time the async flush worker lingers from the oldest queued `Ordered` commit to coalesce
 /// consecutive guest fsyncs into one `BlockDevice::flush()` before flushing anyway (board 15519;
-/// stays well inside `doc-12`'s 50 ms `local_lag` budget and is bypassed immediately on any
-/// fence/drain/backpressure/close).
+/// bypassed immediately on any fence/drain/backpressure/close).
 #[cfg(target_os = "linux")]
 pub(super) const DISK_FLUSH_COALESCE_WINDOW: Duration = Duration::from_millis(5);
 

@@ -312,8 +312,8 @@ impl Counts {
     }
 }
 
-// Bind saved bytes to their exact location. File length is deliberately absent:
-// appending to a log need not retransmit all its earlier complete chunks.
+// Bind saved bytes to their exact location. File length is deliberately absent: a file that grew need
+// not have all its earlier whole pieces sent again.
 fn fingerprint(path: &str, offset: u64, bytes: &[u8]) -> Key {
     Sha256::new()
         .chain_update((path.len() as u64).to_le_bytes())

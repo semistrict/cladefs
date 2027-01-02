@@ -44,11 +44,10 @@
 //!   it in the host's page cache, which would hold a cell's data outside the daemon's budget);
 //!   `fsync(2)`, `fdatasync(2)` and a write `O_SYNC` or `O_DSYNC` (a file's, or `RWF_DSYNC`)
 //!   commit what was written, then wait for the commit's level:
-//!   **local**, on the host's disk (`[fuse].fsync = "local"`, the default, what a VM's flush waits
-//!   for), or **uploaded**, in the bucket (`"uploaded"`, for a host whose disk doesn't outlive it).
-//!   Between, every [`FLUSH_EVERY`] bytes of blocks written or discarded in part commit ordered,
-//!   bounding what an image holds in memory unwritten, and the daemon makes ordered commits local behind them, within the crash
-//!   bound (`server::flush_behind`).
+//!   the **cell**'s own (`[fuse].fsync = "cell"`, the default), what a VM's flush waits for, or
+//!   **uploaded**, in the bucket (`"uploaded"`), whatever the cell's is. Between, every
+//!   [`FLUSH_EVERY`] bytes of blocks written or discarded in part commit ordered, bounding what an
+//!   image holds in memory unwritten.
 //! - **Holes.** What the image never had written, or had discarded, reads as zeros, fetching
 //!   nothing. `fallocate(2)`'s `FALLOC_FL_PUNCH_HOLE` and `FALLOC_FL_ZERO_RANGE` discard (a loop
 //!   device's discard is a punched hole): whole blocks become holes, which commits store as
@@ -476,7 +475,7 @@ impl State {
     /// nothing).
     fn mounted(&self) -> Mounted {
         self.mounted.get().copied().unwrap_or_else(|| Mounted {
-            fsync: FuseSync::Local,
+            fsync: FuseSync::Cell,
             at: std::time::UNIX_EPOCH,
             owner: daemon_owner(),
             mode: FuseConfig::DEFAULT_MODE,
@@ -617,11 +616,7 @@ pub(crate) async fn stop(daemon: &Arc<Daemon>) -> usize {
     let mut failed = 0;
     for (committed, disk) in shut {
         let cell = disk.embedded.id();
-        let local = match committed {
-            Ok(()) => disk.embedded.open_cell().flush().await,
-            Err(errno) => Err(errno),
-        };
-        if let Err(errno) = local {
+        if let Err(errno) = committed {
             log::error!("cladefsd: draining: committing {cell}'s disk file: {errno}");
             failed += 1;
         }
@@ -1203,7 +1198,7 @@ fn wait_for(daemon: &Arc<Daemon>, disk: &Disk, level: FuseSync) -> Result<(), Er
     // cladefs: outside the simulation: FUSE, never built under madsim.
     daemon.block_on(daemon.run(async move {
         match level {
-            FuseSync::Local => open_cell.flush().await,
+            FuseSync::Cell => open_cell.reach_level().await,
             FuseSync::Uploaded => cells::uploaded(&open_cell).await,
         }
     }))

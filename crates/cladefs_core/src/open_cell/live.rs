@@ -46,15 +46,11 @@ pub struct LiveCell {
     /// without forcing `drop_versions` to hold `opening.write` across bucket RPCs (board 15845).
     /// Always acquired before `opening`.
     pub(super) versions_ops: CellRwLock<()>,
-    /// The turns its daemon has taken at making its commits local behind them
-    /// ([`LiveCell::flush_turned`]): how a commit's lag is told in turns, which the daemon's
-    /// load stretches, rather than in time (TASK-110).
-    pub(super) flush_turns: std::sync::atomic::AtomicU64,
     /// What each of its locks is locked through: set by a panic holding one, after which it serves
     /// nothing more (`crate::halt`, TASK-153.16).
     pub(super) halt: Halt,
-    /// How its close goes about its last commits.
-    last_commits: Arc<last_commits::LastCommits>,
+    /// Whether nobody needs what its bucket lacks of it ([`LiveCell::give_up`]).
+    given_up: std::sync::atomic::AtomicBool,
     /// Whether its VM is to open it soon ([`LiveCell::expect_its_vm`]).
     vm_expected: tokio::sync::watch::Sender<bool>,
     /// Whether it is offered to another host ([`LiveCell::offer`]), so that nothing changes it.
@@ -148,9 +144,8 @@ impl LiveCell {
             _keys: keys,
             opening: CellRwLock::new("opening", ()),
             versions_ops: CellRwLock::new("versions_ops", ()),
-            flush_turns: Default::default(),
             halt,
-            last_commits: Default::default(),
+            given_up: Default::default(),
             vm_expected: tokio::sync::watch::Sender::new(false),
             offered: tokio::sync::watch::Sender::new(false),
             closing: Default::default(),
@@ -186,10 +181,9 @@ impl LiveCell {
     /// still reads and changes nothing of it after. Holds no thread while it waits; a cell dropped
     /// unclosed blocks.
     ///
-    /// It fails, closed all the same, if what it committed isn't all local, or its directory isn't
-    /// as its next opening would have it. Commits someone was answered for
-    /// ([`LiveCell::answers_for_commits`]) it tries to make local for as long as the host's disk may
-    /// yet take them ([`last_commits`], board 19668).
+    /// What its bucket lacks of it, its uploader cut short ([`LiveCell::cut_short`]), stays for its
+    /// next opening here. It fails, closed all the same, if the cell failed, and neither its bucket
+    /// nor its backup peer has all that it committed: that is lost ([`LocalCell::close`]).
     pub async fn close(&self) -> Result<()> {
         // At once, before any wait: what opens the cell again meanwhile waits for it (board 11340).
         self.local.closing();
@@ -218,16 +212,25 @@ impl LiveCell {
     async fn close_first(&self) -> Result<()> {
         fail::fail_point!("open_cell::closing");
         self.expect_no_vm();
-        self.last_commits.make_local(&self.local).await;
         if let Some(uploader) = &self.uploader {
             uploader.stop().await;
         }
-        let closed = self.last_commits.close(&self.local).await.map_err(|err| {
-            log::error!("cladefs: closing an extent store: {err:#}");
-            errno(err)
-        });
+        let closed = self.close_local().await;
         self.evict_ephemeral();
         closed
+    }
+
+    /// Closes its local cell, its uploader stopped.
+    async fn close_local(&self) -> Result<()> {
+        if self.given_up.load(std::sync::atomic::Ordering::Acquire) {
+            self.local.discard().await;
+            return Ok(());
+        }
+        let elsewhere = self.uploader.as_ref().map_or(0, |uploader| uploader.kept_through());
+        self.local.close_having(elsewhere).await.map_err(|err| {
+            log::error!("cladefs: closing an extent store: {err:#}");
+            errno(err)
+        })
     }
 
     /// Its VM is to open it soon, as a cell's just made or placed here: what closes it once nobody
@@ -282,12 +285,6 @@ impl LiveCell {
         forked.or_else(|| self.uploader.as_ref()?.at_version_origin())
     }
 
-    /// cladefs: a VM is answered for its commits from now on, `Ordered` ones before they are local:
-    /// its daemon's flusher makes them so behind it, and its close those left.
-    pub fn answers_for_commits(&self) {
-        self.last_commits.answered();
-    }
-
     /// cladefs: has the cell take back what a client's tries wasted of its room, writing again and
     /// again what the disk refuses, if that is much ([`local_cell::LocalCell::take_back_waste`]).
     /// For a client whose root says which of the cell's extents count, as a block device's does:
@@ -322,14 +319,6 @@ impl LiveCell {
                 Err(Errno::EIO)
             }
         }
-    }
-
-    /// cladefs: returns why its close, which may outlive the cell's last holder, can't end for now,
-    /// once it can't ([`last_commits`]): for a call that awaits the close and is to be answered
-    /// meanwhile. Never, if it isn't stuck.
-    pub fn close_stuck(&self) -> impl std::future::Future<Output = Errno> + Send + use<> {
-        let last_commits = Arc::clone(&self.last_commits);
-        async move { last_commits.stuck().await }
     }
 
     /// cladefs: where this open cell lives on the host.
@@ -416,11 +405,11 @@ impl LiveCell {
         }
     }
 
-    /// Has its close, to come or under way, leave its last commits as they are, neither uploaded nor
-    /// local: the cell is deleted, and nobody needs them.
+    /// Has its close, to come or under way, leave what its bucket lacks of it, neither uploaded nor
+    /// kept: the cell is deleted, and nobody needs it.
     pub fn give_up(&self) {
+        self.given_up.store(true, std::sync::atomic::Ordering::Release);
         self.cut_short();
-        self.last_commits.give_up();
     }
 
     /// The number of the open cell's latest commit.
@@ -588,13 +577,13 @@ impl LiveCell {
     /// Sets the most bytes the open cell's extents may hold, in a commit of its own: grows it, or
     /// shrinks it no lower than what its extents hold (`ENOSPC`). The guest's filesystem, which may
     /// hold more, agrees to a shrink first (the extent daemon's `RESIZE` asks it). Returns once the
-    /// commit is Wal or Local, as the cell's level says ([`LiveCell::make_wal_or_local`]).
+    /// commit is at the cell's level ([`LiveCell::reach_level`]).
     pub async fn set_capacity(&self, capacity: u64) -> Result<()> {
         // Whoever has it open: its VM's writer, one that only reads it, or the daemon for another.
         self.check_gone_on()?;
         let admitted = self.admit(Changing::Capacity)?;
         admitted.local().set_capacity(capacity).await.map_err(errno)?;
-        self.make_wal_or_local().await
+        self.reach_level().await
     }
 
     /// cladefs: `Ok` if the open cell takes a request changing `what` of it: the one gate every
@@ -796,18 +785,13 @@ impl Drop for LiveCell {
         }
         #[cfg(any(test, feature = "testing"))]
         UNCLOSED_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // Its uploader first, which closes its open segment, uploads what it made local and stops
+        // Its uploader first, which closes its open segment, uploads what it committed and stops
         // (TASK-192); then the cell. Closing from the first: what waits for the close, as a fork of
-        // a version it made does, waits for its uploads too (TASK-644).
+        // a version it made does, waits for its uploads too (TASK-644). Dropped unclosed, outside the
+        // simulation, closed here, waiting on the dropping thread (board 2944). Its error is logged,
+        // with no one to hear it.
         self.local.closing();
-        fail::fail_point!("open_cell::closing");
-        drop(self.uploader.take());
-        // Dropped unclosed, outside the simulation, closed here, waiting on the dropping thread, as
-        // its uploader's drop waits (board 2944).
-        if let Err(err) = local_cell::wait_here(self.last_commits.close_once(&self.local)) {
-            log::error!("cladefs: closing an extent store: {err:#}");
-        }
-        self.evict_ephemeral();
+        let _ = local_cell::wait_here(self.close_first());
     }
 }
 

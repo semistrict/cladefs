@@ -256,9 +256,9 @@ impl Opening {
     }
 
     /// Opens the cell directory at `path`, as of its last commit, into memory: its uploader takes its
-    /// cell's head, with the token its placement names or `keeping`'s, and recovers it, the cell's
-    /// write-ahead log put after its end (TASK-165.9); a log another writer's commits moved past
-    /// refuses (`ESTALE`) until `cladefsctl take` drops it.
+    /// cell's head, with the token its placement names or `keeping`'s, and recovers it, with what
+    /// the cell's last opening here left that its bucket lacks (TASK-165.9), unless another writer
+    /// has committed since.
     ///
     /// In a span of its own, `store.open` (`bucket_cell::trace`, TASK-258).
     pub async fn open_live(&self, path: impl AsRef<Path>) -> Result<Arc<LiveCell>, Error> {
@@ -512,9 +512,7 @@ impl Opening {
     /// Takes `cell` into the cell directory at `path`, of `capacity` bytes until a commit of the
     /// cell's sets one, placed at `token`'s placement if given (doc-14, Opening an open cell), and
     /// into memory: a new one if nothing is at `path`, which recovers the cell as the bucket holds
-    /// it; or the one there, opened, its write-ahead log dropped if another writer's commits moved
-    /// the cell past it (`ESTALE` opening it otherwise), the commits it held, never acknowledged,
-    /// lost (doc-7, Recovery on the same host; TASK-165.9). Its head as `initial_head` already read
+    /// it; or the one there, opened ([`Opening::open_live`]). Its head as `initial_head` already read
     /// it, if given, as the directory is opened (board 15702).
     pub async fn take_live(
         &self,
@@ -541,7 +539,7 @@ impl Opening {
                 if let Some(token) = token {
                     OpenCell::placed_on(&self.host, path, token).await?;
                 }
-                host_cell::take_with_head_on(&self.host, path, self.keeping.clone(), initial_head)
+                host_cell::open_with_head_on(&self.host, path, self.keeping.clone(), initial_head)
                     .await?
             }
         };

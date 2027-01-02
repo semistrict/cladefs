@@ -777,6 +777,13 @@ impl<D: Dir> Uploader<D> {
         self.shared.progress().head_acknowledged >= epoch
     }
 
+    /// The last commit that the bucket has, or the backup peer: losing this host loses none up to it.
+    pub fn kept_through(&self) -> u64 {
+        let peer = self.shared.peer_wal_replicator.get();
+        let on_peer = peer.map_or(0, |replicator| replicator.durable_through());
+        self.shared.progress().head_acknowledged.max(on_peer)
+    }
+
     /// Synchronously clears `<C>head.wal_peer = None` and drops the backup peer after an explicit
     /// `Uploader::uploaded` / `SyncCell` barrier once cold storage has acknowledged all commits.
     pub fn detach_wal_if_caught_up(

@@ -27,7 +27,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock, Weak};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::watch;
 
 /// Worker threads for the daemon's consolidated async runtime (`cladefsd`), replacing the separate
 /// `IO` (2), `control` (2), `peers` (2), and `memory governor` (1) runtimes.
@@ -190,8 +190,6 @@ pub struct Daemon {
     pub(super) default_tenant_memory: OnceLock<Arc<server::Memory>>,
     /// The resolved directories of its `[[disks]]`, if it has any.
     pub(super) roots: OnceLock<Result<Option<Arc<[PathBuf]>>, String>>,
-    /// Concurrency semaphore for background cell flushes (`server::FLUSHES`).
-    pub(super) flush_turns: Semaphore,
     /// Connected VM processes tracked for quarantine and watchdog.
     pub(super) vm_peers: Mutex<Vec<Arc<server::Peer>>>,
     /// Per-thread active quarantine waiters for [`server::Parking::counting`] (board 11703).
@@ -321,7 +319,6 @@ const _: () = {
             connected,
             default_tenant_memory,
             roots,
-            flush_turns,
             vm_peers,
             parking,
             watching_vm_peers,
@@ -394,7 +391,6 @@ const _: () = {
         assert_send_sync(connected);
         assert_send_sync(default_tenant_memory);
         assert_send_sync(roots);
-        assert_send_sync(flush_turns);
         assert_send_sync(vm_peers);
         assert_send_sync(parking);
         assert_send_sync(watching_vm_peers);
@@ -479,7 +475,6 @@ impl Daemon {
             connected: Mutex::new(0),
             default_tenant_memory: OnceLock::new(),
             roots: OnceLock::new(),
-            flush_turns: Semaphore::new(server::FLUSHES),
             vm_peers: Mutex::new(Vec::new()),
             parking: Mutex::new(Vec::new()),
             watching_vm_peers: Once::new(),

@@ -78,11 +78,7 @@ pub(super) async fn to_the_end<T: Send + 'static>(
 
 /// Maximum file length permitted for a relative path inside a staged cell directory.
 pub(super) fn max_file_len(path: &str) -> u64 {
-    if path == local_cell::LOCAL_CHECKPOINT {
-        local_cell::MAX_LOCAL_CHECKPOINT_BYTES
-    } else if path.starts_with("logs/") {
-        local_cell::MAX_LOG_BYTES
-    } else if path == "ancestry" || path.starts_with("public-") {
+    if path == "ancestry" || path.starts_with("public-") {
         MAX_METADATA_FILE_BYTES
     } else {
         MAX_DATA_FILE_BYTES

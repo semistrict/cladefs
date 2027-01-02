@@ -7,14 +7,14 @@
 
 use super::*;
 use crate::halt::CellGuard;
-use local_cell::CellIndex;
+use local_cell::Index;
 use tokio::sync::RwLockWriteGuard;
 
 /// What the target of a hand-over is to have of a cell in memory, beside its files.
 #[derive(Clone, Debug)]
 pub struct OfferedCell {
-    /// What the cell holds that its bucket lacks: none for an ephemeral cell, whose files say it.
-    pub index: Option<CellIndex>,
+    /// What of the cell its host's disk has, in those files.
+    pub index: Index,
     /// Of a persistent cell, its head, which it moves from, and which nothing here writes meanwhile.
     pub head: Option<Arc<bucket_cell::layout::Head>>,
 }
@@ -24,32 +24,35 @@ pub struct OfferedCell {
 #[must_use]
 pub struct UntoldOffer<'a> {
     live: &'a LiveCell,
-    cell: Option<OfferedCell>,
+    cell: OfferedCell,
+    asked: Asked<'a>,
     // Whatever changes the cell holds one of these.
     _changing: [CellGuard<'a, RwLockWriteGuard<'a, ()>>; 2],
+}
+
+/// The uploader asked for an offer, if the cell has one: it hears that it is none as this drops.
+struct Asked<'a>(Option<&'a local_cell::upload::Uploader<HostDir>>);
+
+impl Drop for Asked<'_> {
+    fn drop(&mut self) {
+        if let Some(uploader) = self.0 {
+            uploader.end_offer();
+        }
+    }
 }
 
 impl UntoldOffer<'_> {
     /// What the target is to have.
     pub fn cell(&self) -> &OfferedCell {
-        self.cell.as_ref().expect("an offer not made yet")
+        &self.cell
     }
 
     /// Makes the offer: it stands until it is withdrawn ([`LiveCell::withdraw`]), and whoever would
     /// change the cell meanwhile is refused (`EBUSY`).
     pub fn stand(mut self) -> OfferedCell {
         self.live.offered.send_replace(true);
-        self.cell.take().expect("an offer not made yet")
-    }
-}
-
-impl Drop for UntoldOffer<'_> {
-    fn drop(&mut self) {
-        if self.cell.is_some()
-            && let Some(uploader) = &self.live.uploader
-        {
-            uploader.end_offer();
-        }
+        self.asked.0 = None;
+        self.cell
     }
 }
 
@@ -61,18 +64,18 @@ impl LiveCell {
         let changing =
             [self.versions_ops.write(&self.halt).await?, self.opening.write(&self.halt).await?];
         // From here on, as what follows may fail with the uploader asked.
-        let mut offer = UntoldOffer {
-            live: self,
-            cell: Some(OfferedCell { index: None, head: None }),
-            _changing: changing,
-        };
-        let head = match admitted.uploader() {
+        let asked = Asked(self.uploader.as_ref());
+        let head = match asked.0 {
             Some(uploader) => Some(uploader.offer().await.map_err(crate::bucket::failed)?),
             None => None,
         };
         let index = admitted.local().index().await.map_err(Error::new)?;
-        offer.cell = Some(OfferedCell { index, head });
-        Ok(offer)
+        Ok(UntoldOffer {
+            live: self,
+            cell: OfferedCell { index, head },
+            asked,
+            _changing: changing,
+        })
     }
 
     /// Withdraws the cell's offer, if one stands, so that no move by it lands any more, and the cell

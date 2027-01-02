@@ -1104,11 +1104,10 @@ mod tests {
         let making = (None, Kind::Memory, None, true);
         let cell = cells::create(daemon, path.clone(), 16 << 20, new, making).await.unwrap();
 
-        // Its last flush panics, and its close, for whoever needs it gone from memory, finds the
-        // commits gone.
+        // Its close, for whoever needs it gone from memory, fails to keep what it committed.
         let arena = crate::server::default_tenant().unwrap().memory_arena().clone();
         let embedded = crate::embedded::embed_at(daemon, &path, arena).await.unwrap();
-        fail::cfg("cell::flushing", "panic").unwrap();
+        fail::cfg("cell::indexing", "return").unwrap();
         let extent = ExtentId { cell: cell.id, sequence: 1 };
         let open_cell = embedded.open_cell();
         open_cell.write(extent, 0, &[VolatileSlice::from(&[7; 4096][..])]).await.unwrap();
@@ -1116,7 +1115,7 @@ mod tests {
         drop(embedded);
         let closed = cells::hold_cell_alone(daemon, &path).await.map(drop);
         assert_eq!(closed, Err(Errno::EIO), "the close lost no commit");
-        fail::remove("cell::flushing");
+        fail::remove("cell::indexing");
         let lost = || host_fs::may_block(|| daemon.host.local().lost_commits(&path));
         assert!(lost().is_some(), "its host doesn't know of the commits lost");
 

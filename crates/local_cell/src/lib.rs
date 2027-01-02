@@ -213,7 +213,7 @@ pub use cell::{
     InspectedMetadata, LastSequence, LocalCell, LocatedParts, NoSpace, NotQuiescent, Opening,
     Options, PartlyRelocated, Recovering, Relocated, Relocating, SpentExtent, TooLong, TooSmall,
     Unaligned, Unmade, Usage, Write, WriteBehind, WriteCommitPhase, WriteCommitResult,
-    index::{CellIndex, EphemeralIndex, Index, Punched, Run},
+    index::{CellIndex, EphemeralIndex, Index, Punched, Run, handed_over},
 };
 pub use dir::{
     Dir, DirFile, DiskDir, DiskFile, File, HostDir, HostFile, MAX_LOG_BYTES, MAX_RAW_SEGMENT_BYTES,

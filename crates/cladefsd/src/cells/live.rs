@@ -294,8 +294,7 @@ async fn all_uploaded(live: &LiveCell, mut tries: Tries) {
 
 /// Returns once every commit of `live` so far is uploaded, holding no thread.
 pub(crate) async fn uploaded(live: &LiveCell) -> Result<(), Errno> {
-    let epoch = live.make_local().await?;
-    live.uploaded(epoch).await
+    live.uploaded(live.committed()?).await
 }
 
 /// How long a cell that a hand-over brought is left to its VM, whose opening takes it.

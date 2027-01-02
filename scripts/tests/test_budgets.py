@@ -25,7 +25,7 @@ def stats(*, over=0, held=100 * MIB, io_written=300 * MIB, uploaded=0, cache="ca
     return "\n".join([
         f"object-store: get=1 create=2 up-segments={uploaded} up-extents=0 down=0 failed-create=0",
         "daemon: fetched-bytes=4096 written_raw_bytes=104857600 written_copied_bytes=0 "
-        "written_framed_bytes=52428800 written_own_bytes=0 written_log_bytes=4096 "
+        "written_framed_bytes=52428800 written_own_bytes=0 "
         f"{kinds}written_writes=400 stats_written_bytes=8192 io_write_bytes={io_written} "
         "io_cancelled_write_bytes=0",
         "requests: write=400 write-ns=1000 commit=10 commit-ns=1000",
@@ -127,7 +127,7 @@ class Budgets(unittest.TestCase):
         before its own write was counted, and the run failed."""
         lines = [
             "daemon: fetched-bytes=0 written_raw_bytes=0 written_copied_bytes=0 "
-            "written_framed_bytes=0 written_own_bytes=0 written_log_bytes=0 written_writes=0 "
+            "written_framed_bytes=0 written_own_bytes=0 written_writes=0 "
             "stats_written_bytes=106496 io_write_bytes=110592 io_cancelled_write_bytes=0",
             f"uploads: held=0 max-held=0 budget={512 * MIB}",
             f"process: cpu-ns=54590000 anon=14315520 max-anon=14315520 shmem=0 max-shmem=0 "

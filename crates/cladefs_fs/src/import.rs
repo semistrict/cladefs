@@ -608,7 +608,7 @@ impl Unfinished {
         cladefs_core::open_cell::release(open_cell).await;
         let whole = async {
             filled?;
-            live.make_local().await.map_err(Error::new)?;
+            live.committed().map_err(Error::new)?;
             fail::fail_point!("cladefsd::publishing_import");
             Ok(())
         };

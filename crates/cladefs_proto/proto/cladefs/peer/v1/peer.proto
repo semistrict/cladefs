@@ -167,8 +167,8 @@ message CellTailChunk {
   MigrateFileRequest piece = 2;
   bytes digest = 3;
   uint32 reused = 4; // length of a matching chunk, no payload
-  // The next piece of an encoded CellIndex, all of them before the first file: of a persistent cell
-  // offered, never of a live copy nor of an ephemeral cell.
+  // The next piece of an encoded CellIndex, or EphemeralCellIndex of an ephemeral cell, all of them
+  // before the first file: of a cell offered, never of a live copy.
   bytes index = 5;
   // What the cell is, with the versions: its files don't say.
   CellDescription description = 6;
@@ -198,6 +198,34 @@ message CellIndex {
   // that freed some, and the sequence numbers of the extents freed, ascending.
   optional uint64 punched_through = 5;
   repeated uint64 punched = 6;
+}
+
+// An ephemeral cell offered to another host, as of its last commit, its data in the files sent with
+// it (`local_cell::EphemeralIndex`).
+message EphemeralCellIndex {
+  // The cell's last commit.
+  uint64 committed = 1;
+  // A number past every segment's, for the next.
+  uint64 next = 2;
+  // Its own extents, by their sequence numbers, ascending; and of each, at the same place in the
+  // lists: the segment it is in, by its number, and where in it, in bytes.
+  repeated uint64 extents = 3;
+  repeated uint64 segments = 4;
+  repeated uint64 offsets = 5;
+  repeated uint64 lens = 6;
+  // The extents that it freed of those it was forked with, by the cell that wrote each, and their
+  // sequence numbers, ascending.
+  repeated uint64 freed_cells = 7;
+  repeated uint64 freed = 8;
+  // Its root, as its last commit set it.
+  bytes root = 9;
+  // The next sequence number to give an extent.
+  uint64 next_sequence = 10;
+  // The runs of sequence numbers spent: each one's first, and the one past its last, ascending.
+  repeated uint64 spent_from = 11;
+  repeated uint64 spent_to = 12;
+  // Its bytes.
+  uint64 capacity = 13;
 }
 
 // One own-extent `(sequence, framed_bytes)` carried alongside a Peer WAL commit record.

@@ -188,7 +188,6 @@ pub(super) async fn run_connection(
         reads: OnceLock::new(),
         phase: SharedLock::new("connection phase", Mutex::new(Phase::Unopened)),
         window: SharedLock::new("connection window", Mutex::new(None)),
-        behind: SharedLock::new("connection behind", Mutex::new(None)),
         shrinking: Shrinking::new(),
         privates: Waiters::new("connection privates"),
         resized_acks: Waiters::new("connection resized_acks"),
@@ -411,14 +410,6 @@ pub(super) async fn run_connection(
     // Drain and detach any daemon-managed `BlockImage` (`BLOCK_ATTACH`) before closing the cell so
     // every acknowledged async commit lands and no `OpenCell` reference lingers in `BlockDevice`.
     connection.close_block_image().await;
-    // What it committed is durable before another connection may open its cell.
-    let behind = connection.behind.with(Mutex::lock).take();
-    if let Some((stop, behind)) = behind {
-        drop(stop);
-        // Panicked: the panic halted its cell as it went through the cell's locks (crate::halt),
-        // whose next opener has it as of its last commit.
-        let _ = behind.await;
-    }
     finish_connection(connection).await;
     // Its view of its cell goes, with its window and open extents, before another connection may
     // open it: once nothing holds the connection any more, as a request's job, its receiving task,
@@ -1069,17 +1060,6 @@ impl Drop for Connection {
 }
 
 impl Connection {
-    /// Runs `work` behind its cell, a task on the daemon's runtime, until it is told to stop: the
-    /// sender of the receiver it is given dropped.
-    pub(super) fn start_behind<F: std::future::Future<Output = ()> + Send + 'static>(
-        &self,
-        work: impl FnOnce(tokio::sync::oneshot::Receiver<()>) -> F,
-    ) {
-        let (stop, stopped) = tokio::sync::oneshot::channel();
-        let task = self.daemon().spawn(work(stopped));
-        *self.behind.with(Mutex::lock) = Some((stop, task));
-    }
-
     /// cladefs: admits a message of `header`, before its payload is read, as the protocol's bounds
     /// allow what its VM process keeps in flight (TASK-79.16): its requests not answered
     /// ([`MAX_REQUESTS`]), and their stream data ([`MAX_STREAM_BYTES`]), with what the connection

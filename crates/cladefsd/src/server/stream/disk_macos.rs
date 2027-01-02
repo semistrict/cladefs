@@ -368,7 +368,7 @@ impl Connection {
         if open_cell.info()?.capacity < target_cap {
             open_cell.set_capacity(target_cap).await?;
         } else {
-            open_cell.make_wal_or_local().await?;
+            open_cell.reach_level().await?;
         }
         if capacity > self.notified_disk_size.load(Ordering::Acquire) {
             self.tell_capacity(capacity, false)?;

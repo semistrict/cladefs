@@ -154,23 +154,18 @@ pub(crate) async fn give_up_held(
 
 /// Closes the cell that `hold` holds, if it is in memory: in a task of `daemon`'s, which goes on with
 /// the cell held should the caller give up (`ECONNABORTED`, board 14867). It fails as the close does
-/// ([`LiveCell::close`]), or, with why, once the cell's last commits can't be made local for now, its
-/// close trying on behind (board 19668).
+/// ([`LiveCell::close`]).
 ///
 /// [`LiveCell::close`]: cladefs_core::open_cell::LiveCell::close
 pub(crate) async fn close_held(daemon: &Daemon, hold: &Arc<Hold>) -> Result<(), Errno> {
     let Some(live) = hold.cell() else { return Ok(()) };
-    let stuck = std::pin::pin!(live.close_stuck());
     let hold = Arc::clone(hold);
-    let closing = std::pin::pin!(finished(daemon, "closing a cell", async move {
+    let closing = finished(daemon, "closing a cell", async move {
         let closed = live.close().await;
         hold.closed();
         closed
-    }));
-    match futures::future::select(closing, stuck).await {
-        futures::future::Either::Left((closed, _)) => closed.map_err(|err| err.errno)?,
-        futures::future::Either::Right((errno, _)) => Err(errno),
-    }
+    });
+    closing.await.map_err(|err| err.errno)?
 }
 
 /// Runs `work`, which blocks, on one of the runtime's blocking threads, and returns what it

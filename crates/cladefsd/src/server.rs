@@ -28,7 +28,6 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak, mpsc};
 
 mod block_image;
 mod connection;
-mod flush;
 mod listen;
 mod open;
 mod tenant;
@@ -36,7 +35,6 @@ mod transfer;
 mod vm_process;
 
 pub(crate) use connection::*;
-pub(crate) use flush::*;
 pub(crate) use listen::*;
 #[cfg(not(madsim))]
 pub use listen::{serve, serve_tenant};
@@ -69,10 +67,6 @@ pub(crate) mod stream;
 /// KVM's asynchronous page faults' workers, 64 a vCPU queued at most; resolving 64 at once, each a
 /// part from object storage in 30 to 100 ms, pages in hundreds of MiB a second for it.
 pub(super) const PAGE_INS: usize = 64;
-
-/// Target interval between the starts of background flushes. The Local lag
-/// measured for doc-12 includes the time it takes to sync each batch.
-pub(crate) const FLUSH_EVERY: std::time::Duration = std::time::Duration::from_millis(50);
 
 impl Tenant {
     /// A new tenant on `daemon`, granted, of the ID `id` in the bucket (TASK-364), whose cells are
@@ -269,9 +263,6 @@ pub(super) fn key_in_dir(key: &Path, dir: &Path) -> bool {
 /// How long a shrink waits for the guest's answer.
 const SHRINK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// What works behind a connection's cell, a task, and what stops it, dropped.
-type Behind = (tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<()>);
-
 /// Outcome of asking the VM process for dirty DAX disk pages (`DISK_DIRTY_ACK`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DiskDirtyError {
@@ -315,9 +306,6 @@ pub(super) struct Connection {
     /// holding one aborts the daemon (`local_cell::shared`, TASK-149.24).
     phase: SharedLock<Mutex<Phase>>,
     window: SharedLock<Mutex<Option<DaxWindow>>>,
-    /// What works behind the cell, a task, and what stops it, dropped: making a writer's commits
-    /// durable behind them.
-    behind: SharedLock<Mutex<Option<Behind>>>,
     /// The shrink the guest was asked to take, and where its answer goes ([`RESIZED`]).
     shrinking: Shrinking,
     /// cladefs: guest stream `PRIVATE` requests waiting for the VM process's [`PRIVATE_ACK`]
@@ -711,7 +699,7 @@ impl Connection {
                         if !open_cell.is_quiescent()? {
                             return Err(Errno::EBUSY);
                         }
-                        open_cell.flush_commits().await?;
+                        open_cell.committed()?;
                     }
                     if self.frozen.load(Ordering::Acquire) {
                         reply.flags |= MAPPINGS_FROZEN;
@@ -732,10 +720,9 @@ impl Connection {
                         return Err(Errno::EBUSY);
                     }
                     // Its VM, paused, is about to be snapshotted to go elsewhere, or to let its cells
-                    // go to: what it was answered for is local before it does, or it is told now,
-                    // while its memory is whole and it can go on here (board 19668).
+                    // go to: a cell that failed, with what its VM was answered for, says so now.
                     if !self.is_read_only() {
-                        open_cell.flush_commits().await?;
+                        open_cell.committed()?;
                     }
                 }
                 *payload = codec::mappings_payload(&open_cell.window_mappings()?);
@@ -1534,7 +1521,6 @@ mod malformed_ack_tests {
             reads: OnceLock::new(),
             phase: SharedLock::new("connection phase", Mutex::new(Phase::Unopened)),
             window: SharedLock::new("connection window", Mutex::new(None)),
-            behind: SharedLock::new("connection behind", Mutex::new(None)),
             shrinking: Shrinking::new(),
             privates: Waiters::new("connection privates"),
             resized_acks: Waiters::new("connection resized_acks"),
@@ -1627,19 +1613,18 @@ mod malformed_ack_tests {
         recv_task.await.unwrap();
     }
 
-    /// Board 20292: if a connection's task panics during `finish_connection` (for example in
-    /// `flush_commits`), `daemon.connections_work` stays held by `Connection::alive` until the
-    /// teardown task finishes closing the cell, so `drain_daemon` waits for the close and reports
-    /// the cell's lost commits instead of returning `Ok(())` early.
+    /// Board 20292: `daemon.connections_work` stays held by `Connection::alive` until the teardown
+    /// task has closed the cell, so that `drain_daemon` waits for the close and reports the commits
+    /// it lost, instead of returning `Ok(())` early.
     #[tokio::test(flavor = "multi_thread")]
-    async fn drain_waits_for_cell_close_when_finish_connection_panics() {
+    async fn a_drain_waits_for_a_close_that_loses_commits() {
         let _scenario = fail::FailScenario::setup();
         crate::tests::host();
         let daemon = Daemon::new();
         let tenant = default_tenant_on(&daemon).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let root = host_fs::may_block(|| host_fs::canonicalize(dir.path())).unwrap();
-        let path = root.join("ephemeral-panic-drain");
+        let path = root.join("ephemeral-drain");
 
         let stream = connect_in_memory(Arc::clone(&tenant)).unwrap();
         let client_path = path.clone();
@@ -1656,9 +1641,9 @@ mod malformed_ack_tests {
         .await
         .unwrap();
 
-        fail::cfg("cell::flushing", "panic").unwrap();
+        fail::cfg("cell::indexing", "return").unwrap();
         let result = crate::drain::drain_daemon(&daemon, std::time::Duration::from_secs(30)).await;
-        fail::remove("cell::flushing");
+        fail::remove("cell::indexing");
         drop(client);
         let left = result.expect_err("drain must wait for cell close and report lost commits");
         assert!(

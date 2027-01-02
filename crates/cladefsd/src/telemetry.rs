@@ -202,30 +202,9 @@ fn fetches_line(daemon: &Daemon) -> String {
 /// rewrite on the next poll (board 17569).
 async fn daemon_line(daemon: &Daemon) -> (String, String) {
     let named = cladefs_core::stats::stats().named().map(|(name, count)| format!("{name}={count}"));
-    // cladefs: and how long its cells' commits waited to be made durable (TASK-165.9): each
-    // bucket of `local_cell::Lags` a count of its own, within its bound, the last beyond.
-    let lags = local_cell::durability_lags_on(daemon.host.local());
-    let quantile = |fraction| lags.quantile_ms(fraction).unwrap_or(0);
-    let last = local_cell::LAG_BUCKETS - 1;
-    let bucket = |(bucket, count): (usize, &u64)| match bucket == last {
-        false => format!("local_lag_le_{}ms={count}", 1u64 << bucket),
-        true => format!("local_lag_gt_{}ms={count}", 1u64 << (bucket - 1)),
-    };
-    let buckets: Vec<String> = lags.buckets.iter().enumerate().map(bucket).collect();
-    // And where it went: how long its flushes and framings took, phase by phase.
+    // cladefs: and how long its cells' framings took, phase by phase.
     let timings = local_cell::timings();
-    let timed = [
-        timed_fields("flush", &timings.flushes, &local_cell::FLUSH_PHASES),
-        timed_fields("framing", &timings.framings, &local_cell::FRAMING_PHASES),
-        // cladefs: and making the segments framed durable, so many at a time (TASK-310).
-        timed_fields("durable", &timings.durable, &local_cell::DURABLE_PHASES),
-        vec![
-            format!("durable_segments={}", timings.durable_segments),
-            format!("own_sync_max_us={}", timings.own_sync_max_us),
-            format!("raw_sync_max_us={}", timings.raw_sync_max_us),
-        ],
-    ]
-    .concat();
+    let timed = timed_fields("framing", &timings.framings, &local_cell::FRAMING_PHASES);
     // cladefs: the bytes its cells wrote, by kind, against what the process wrote in all, as the
     // kernel counts it, and of that, what went before it was written back (TASK-310).
     let all = local_cell::written();
@@ -254,19 +233,7 @@ async fn daemon_line(daemon: &Daemon) -> (String, String) {
         format!("held_parts_skipped={}", parts.skipped_parts),
     ];
     let io = process_io().await.map(|(name, bytes)| format!("io_{name}={bytes}"));
-    let prefix = format!(
-        "daemon: {} local_lag_count={} local_lag_max_us={} local_lag_p50_ms={} \
-         local_lag_p99_ms={} local_lag_within_50ms={} {} {} {}",
-        named.join(" "),
-        lags.count,
-        lags.max_us,
-        quantile(0.5),
-        quantile(0.99),
-        lags.within_turn,
-        buckets.join(" "),
-        timed.join(" "),
-        written.join(" "),
-    );
+    let prefix = format!("daemon: {} {} {}", named.join(" "), timed.join(" "), written.join(" "),);
     let suffix = format!("{} {}", once.join(" "), held.join(" "));
     let full = format!("{prefix} {stats_written} {suffix} {}", io.join(" "));
     let key = format!("{prefix} {suffix}");
