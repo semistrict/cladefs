@@ -1056,6 +1056,8 @@ fn child_panics_holding() {
     let mapped = client.map(extent, 0, ps as u64, 0);
     // SAFETY: The window's memory, whose faults the cell serves.
     let loaded = unsafe { memory.as_ptr().read_volatile() };
+    // A connection's phase changes as it opens its cell, and no more.
+    drop(connect(&dir.path().join("another"), 1 << 24));
     drop(client);
     let closed = served.join();
     println!("THE END: {written:?} {committed:?} {mapped:?} {loaded} {closed:?}");

@@ -95,7 +95,7 @@ async fn untold_removed(daemon: &Arc<Daemon>, untold: &Untold) -> Result<(), Str
     let said = |errno: Errno| errno.to_string();
     let path = untold.path.as_path();
     {
-        let _alone = hold_for_removal(daemon, path, true).await.map_err(said)?;
+        let _alone = hold_given_up(daemon, path, false).await.map_err(|err| err.to_string())?;
         unclaimed(daemon, path).await.map_err(said)?;
         let marking = || untold_marked(&daemon.host, untold, path);
         host_fs::blocking_async(marking).await.map_err(said)?;

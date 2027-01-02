@@ -1020,7 +1020,7 @@ fn open_disk(daemon: &Arc<Daemon>, cell: CellId) -> Result<Arc<Disk>, Errno> {
     });
     // Start bounded background small-segment + parallel radix-tree warming and persistent boot
     // read-evidence prefetching on cold open (board 16874). Coalesces with any warm/prediction
-    // already started by `take_disk_cell_open` and aborts immediately if `disk` closes or drops.
+    // already started as the cell was taken, and aborts immediately if `disk` closes or drops.
     disk.embedded.open_cell().spawn_warm_small_segments();
     let warm_blocks = Arc::clone(&disk.blocks);
     let warm_cell = Arc::clone(disk.embedded.open_cell());

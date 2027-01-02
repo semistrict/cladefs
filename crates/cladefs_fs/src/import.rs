@@ -33,12 +33,13 @@ pub mod testing;
 
 #[cfg(not(madsim))]
 pub use disk::import_disk;
-pub use disk::{DiskFs, DiskImportOptions, DiskImporter, import_disk_keeping_on};
+pub use disk::{DiskFs, DiskImportOptions, DiskImporter, import_disk_live};
 
 use crate::storage::Storage;
 use anyhow::{Context as _, bail, ensure};
 use cladefs_core::error::{Errno, Error};
 use cladefs_core::host_cell::CellOf;
+use cladefs_core::open_cell::LiveCell;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -82,7 +83,33 @@ pub async fn import_memory(
     let host = cladefs_core::Host::process();
     let keeping = cladefs_core::host_cell::keeping_on(host).map_err(Error::new)?;
     let of = CellOf::New(cladefs_core::host_cell::DEFAULT_TENANT);
-    import_memory_keeping_on(host, path.as_ref(), file, of, make_version, false, keeping).await
+    let path = path.as_ref();
+    let live = import_memory_live(host, path, file, of, false, keeping).await?;
+    made_and_closed(host, path, live, make_version).await
+}
+
+/// Closes `live`, just imported at `path` on `host`, for a process that has it for the import alone,
+/// with an initial version if `make_version`: its ID and the version's. Deleted if that fails.
+#[cfg(not(madsim))]
+async fn made_and_closed(
+    host: &std::sync::Arc<cladefs_core::Host>,
+    path: &Path,
+    live: std::sync::Arc<LiveCell>,
+    make_version: bool,
+) -> Result<(cladefs_core::CellId, Option<u64>), Error> {
+    let version = match make_version {
+        true => live.make_version(None).await.map(Some),
+        false => Ok(None),
+    };
+    let closed = live.close().await.map_err(Error::new);
+    match version.and_then(|version| closed.map(|()| version)) {
+        Ok(version) => Ok((live.cell(), version)),
+        Err(err) => {
+            drop(live);
+            delete_half_made(host.clone(), path.to_owned()).await;
+            Err(err)
+        }
+    }
 }
 
 /// Opens `path` as a regular file without blocking on FIFOs (boards 15614, 15621): passes
@@ -471,20 +498,16 @@ pub(crate) fn write_file_direct(path: &Path, bytes: &[u8]) -> anyhow::Result<()>
 }
 
 /// cladefs: makes a memory cell at `path` on `host` as [`import_memory`] does, the new cell `of`
-/// says, kept as `keeping` says (board 11222); when `ephemeral` is true, creates a standalone host-local
-/// ephemeral memory cell with zero bucket uploads (`make_version` must be false).
-pub async fn import_memory_keeping_on(
+/// says, kept as `keeping` says (board 11222), and returns it whole, in memory; when `ephemeral`, a
+/// standalone host-local ephemeral memory cell, with zero bucket uploads.
+pub async fn import_memory_live(
     host: &std::sync::Arc<cladefs_core::Host>,
     path: &Path,
     file: &Path,
     of: CellOf,
-    make_version: bool,
     ephemeral: bool,
     keeping: local_cell::upload::Options,
-) -> Result<(cladefs_core::CellId, Option<u64>), Error> {
-    if ephemeral && make_version {
-        return Err(Error::new(Errno::EINVAL).context("an ephemeral memory cell has no versions"));
-    }
+) -> Result<std::sync::Arc<LiveCell>, Error> {
     let page = cladefs_core::OpenCell::BLOCK_SIZE as u64;
     let source_path = file.to_owned();
     let (source, size) = host_fs::blocking_async(move || -> Result<_, Error> {
@@ -558,35 +581,8 @@ pub async fn import_memory_keeping_on(
         }
         blocks.flush_async().await.map_err(Error::new)
     };
-    if let Err(err) = writing.await {
-        cladefs_core::open_cell::release(open_cell).await;
-        unfinished.delete().await;
-        return Err(err);
-    }
-    let cell = open_cell.cell();
-    let version = if make_version {
-        match open_cell.make_version(None).await {
-            Ok(version) => Some(version),
-            Err(err) => {
-                cladefs_core::open_cell::release(open_cell).await;
-                unfinished.delete().await;
-                return Err(err);
-            }
-        }
-    } else {
-        None
-    };
-    if let Err(errno) = cladefs_core::open_cell::release_checked(open_cell).await {
-        unfinished.delete().await;
-        return Err(Error::new(errno));
-    }
-    fail::fail_point!("cladefsd::publishing_import");
-    if let Err(err) = host_fs::blocking_async(|| Storage::made_on(host, path)).await {
-        unfinished.delete().await;
-        return Err(err);
-    }
-    unfinished.finish();
-    Ok((cell, version))
+    let written = writing.await;
+    unfinished.finished(open_cell, written).await
 }
 
 /// A cell being made, at the path it holds, which is deleted unless it is
@@ -611,9 +607,34 @@ impl Unfinished {
         Self { host: host.clone(), path: deletes.then(|| path.to_owned()) }
     }
 
-    /// Keeps the cell, made whole.
-    fn finish(mut self) {
-        self.path = None;
+    /// The cell, which its making has as `open_cell`, once its filling ended as `filled` says: whole,
+    /// and in memory still; or closed, and deleted.
+    async fn finished(
+        mut self,
+        open_cell: std::sync::Arc<cladefs_core::OpenCell>,
+        filled: Result<(), Error>,
+    ) -> Result<std::sync::Arc<LiveCell>, Error> {
+        let live = open_cell.live().clone();
+        cladefs_core::open_cell::release(open_cell).await;
+        let whole = async {
+            filled?;
+            live.make_local().await.map_err(Error::new)?;
+            fail::fail_point!("cladefsd::publishing_import");
+            host_fs::blocking_async(|| Storage::made_on(&self.host, live.path())).await
+        };
+        match whole.await {
+            Ok(()) => {
+                self.path = None;
+                Ok(live)
+            }
+            Err(err) => {
+                // Logged by the close itself; why it isn't made is said.
+                let _ = live.close().await;
+                drop(live);
+                self.delete().await;
+                Err(err)
+            }
+        }
     }
 
     /// Deletes the cell, half made.

@@ -257,7 +257,7 @@ pub async fn open_first_cancellable<D: Dir>(
     };
     let incarnation = node_local::Incarnation::now();
     let shared = stop_guard.shared.take().expect("stop_guard still holds shared");
-    let uploader = Uploader { shared, bucket, stopped: Some(stopped), incarnation, _dir: dir };
+    let uploader = Uploader { shared, bucket, stopped, incarnation, dir: Mutex::new(Some(dir)) };
     Ok((opened, uploader))
 }
 

@@ -54,7 +54,7 @@ pub enum HeadKek {
     Shredded,
 }
 
-/// What a daemon holds of a cell open ([`Held::cells`]).
+/// What a daemon holds of a cell in memory ([`Held::cells`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cell {
     /// Where it is, as the daemon's table keys it.
@@ -80,7 +80,7 @@ impl Daemon {
     /// module's docs).
     pub fn held(&self) -> Held {
         let (mut cells, mut failed) = (BTreeMap::new(), BTreeMap::new());
-        for (path, open) in self.table.written() {
+        for (path, open) in self.table.cells() {
             match Self::cell_held(path, &open) {
                 Ok(cell) => drop(cells.insert(open.cell(), cell)),
                 Err(why) => drop(failed.insert(open.cell(), why)),
@@ -98,7 +98,7 @@ impl Daemon {
     }
 
     /// What it holds of `open`, the cell at `path`: why not, if the cell failed.
-    fn cell_held(path: PathBuf, open: &cladefs_core::OpenCell) -> Result<Cell, String> {
+    fn cell_held(path: PathBuf, open: &cladefs_core::open_cell::LiveCell) -> Result<Cell, String> {
         let info = open.info().map_err(|err| err.to_string())?;
         let holding = open.holding().map_err(|err| err.to_string())?;
         let local = open.local();

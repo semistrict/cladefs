@@ -4657,7 +4657,7 @@ async fn final_verification_pass(ctx: &OrchestrateCtx, clients: &mut AgentClient
         match slot.mode {
             CellMode::Extent => {
                 // Always force a bucket-checked reopen in the quiescent final pass so a fenced
-                // host still holding a cached/Kept handle at `expected_min_commits` cannot
+                // host with the cell in memory still at `expected_min_commits` cannot
                 // mask corruption or divergence on the authoritative bucket copy.
                 let req = json!({
                     "op": "VerifyExtents",

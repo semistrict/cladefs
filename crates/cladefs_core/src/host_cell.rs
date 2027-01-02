@@ -84,7 +84,7 @@ pub async fn new_cell_at_on(host: &crate::Host, url: &str, tenant: u64) -> Resul
 
 /// A cell of a new cell of the default tenant's, of a random ID no allocator gave: for tests
 /// that write a cell's objects themselves, as no cell does, or name a fork's child
-/// (`OpenCell::fork_to`).
+/// (`LiveCell::fork_to`).
 #[cfg(any(test, feature = "testing"))]
 pub fn new_alone() -> CellId {
     named(DEFAULT_TENANT)
@@ -97,7 +97,7 @@ pub fn named(tenant: u64) -> CellId {
 }
 
 /// A child of a fork of `parent`, of a random ID no allocator gave, for tests that name it
-/// (`OpenCell::fork_to`): of a new cell of its tenant's. Random, not next to its parent's: an
+/// (`LiveCell::fork_to`): of a new cell of its tenant's. Random, not next to its parent's: an
 /// allocator gives the IDs of its block in order, the next to another cell.
 #[cfg(any(test, feature = "testing"))]
 pub fn fork_child(parent: CellId) -> CellId {
@@ -1926,6 +1926,29 @@ pub enum DeleteOutcome {
     LocalRemovedMissingMetadata,
 }
 
+/// Ends the head in `bucket` of the ephemeral cell `cell`, whose directory on `host` is at `path`:
+/// `EBUSY` if the head says that it is another host's, or on its way there, or a persistent cell's.
+pub(crate) async fn end_ephemeral(
+    host: &crate::Host,
+    path: &Path,
+    bucket: &ObjectBucket,
+    cell: CellId,
+) -> Result<(), Failure> {
+    let holder = bucket_cell::Bucket::random_u64(bucket);
+    let ending =
+        bucket_cell::lifecycle::delete_ephemeral(bucket, cell, on_host(host, path), holder);
+    match ending.await {
+        Ok(_) => Ok(()),
+        Err(bucket_cell::Error::Stale) => {
+            Err(Failure::Local(Arc::new(anyhow::Error::new(Errno::EBUSY).context(format!(
+                "ephemeral cell {cell} at {} is migrating, owned elsewhere, or persistent",
+                path.display()
+            )))))
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
 /// Deletes the cell directory at `path` on `host`, which nothing has open.
 pub async fn delete_on(
     host_ctx: &crate::Host,
@@ -1977,18 +2000,7 @@ pub async fn delete_on_target(
                     format!("deleting ephemeral cell {cell} at {}: no bucket", dir.display()),
                 ))));
             };
-            let on = on_host(host_ctx, path);
-            let holder = bucket_cell::Bucket::random_u64(target_bucket);
-            match bucket_cell::lifecycle::delete_ephemeral(target_bucket, cell, on, holder).await {
-                Ok(_) => Ok(()),
-                Err(bucket_cell::Error::Stale) => Err(Failure::Local(Arc::new(
-                    anyhow::Error::new(Errno::EBUSY).context(format!(
-                        "ephemeral cell {cell} at {} is migrating, owned elsewhere, or persistent",
-                        dir.display()
-                    )),
-                ))),
-                Err(err) => Err(err.into()),
-            }
+            end_ephemeral(host_ctx, path, target_bucket, cell).await
         })
         .await?;
         return Ok(DeleteOutcome::Deleted);
@@ -2014,20 +2026,9 @@ pub async fn delete_on_target(
                 None => None,
             };
             if let Some(target_bucket) = opened_bucket.as_deref().or(bucket) {
-                let on = on_host(host_ctx, path);
-                let holder = bucket_cell::Bucket::random_u64(target_bucket);
-                match bucket_cell::lifecycle::delete_ephemeral(target_bucket, cell, on, holder)
+                end_ephemeral(host_ctx, path, target_bucket, cell)
                     .await
-                {
-                    Ok(_) => {}
-                    Err(bucket_cell::Error::Stale) => {
-                        return Err(Error::new(anyhow::Error::new(Errno::EBUSY).context(format!(
-                            "ephemeral cell {cell} at {} is migrating, owned elsewhere, or persistent",
-                            path.display()
-                        ))));
-                    }
-                    Err(err) => return Err(Error::new(err)),
-                }
+                    .map_err(crate::bucket::failed)?;
             }
         }
         delete_with_known_on(host_ctx, path, Some(cell), async |_, _| Ok(())).await?;
@@ -2123,12 +2124,9 @@ async fn delete_tombstoned_on(
                     ))));
                 };
                 let token = placed.map_or_else(token, Ok).map_err(Error::from)?;
-                local_cell::upload::delete_cell(target_bucket, cell, token).await.map_err(
-                    |failure| match crate::bucket::errno(&failure) {
-                        Some(errno) => Error::new(anyhow::Error::from(failure).context(errno)),
-                        None => Error::from(failure),
-                    },
-                )?;
+                local_cell::upload::delete_cell(target_bucket, cell, token)
+                    .await
+                    .map_err(crate::bucket::failed)?;
             }
             let removed = host_fs::blocking_async(move || {
                 tombstoned.remove(host_ctx.local(), local_cell::ExpectedTombstone::BucketCell(cell))

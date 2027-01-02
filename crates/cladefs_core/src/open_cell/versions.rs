@@ -57,7 +57,7 @@ pub enum CellSnapshot {
     },
 }
 
-/// cladefs: a version of a cell ([`OpenCell::versions`]).
+/// cladefs: a version of a cell ([`LiveCell::versions`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VersionInfo {
     /// Its ID, unique in its cell.
@@ -84,10 +84,10 @@ impl VersionInfo {
     }
 }
 
-impl OpenCell {
+impl LiveCell {
     /// cladefs: makes a version of the cell (doc-18, doc-20): a name for its state as of its
     /// last commit, once nothing is open. One local commit closing its segment, Wal or Local when
-    /// this returns, as the cell's level says ([`OpenCell::make_wal_or_local`]): the cell's head
+    /// this returns, as the cell's level says ([`LiveCell::make_wal_or_local`]): the cell's head
     /// names it once its segment is uploaded, behind. Of the versions, the newest `keep_last` are
     /// kept then, if given, the rest dropped. Returns its ID. `ENOTSUP` without an uploader, which
     /// names versions. Failing once committed, no peer nor the bucket taking a Wal one, the
@@ -179,7 +179,7 @@ impl OpenCell {
         Ok(())
     }
 
-    /// cladefs: commits a version as [`OpenCell::make_version`] does, of the open cell quiescent if
+    /// cladefs: commits a version as [`LiveCell::make_version`] does, of the open cell quiescent if
     /// `quiescent` (`LocalCell::commit_version`), and returns `(version_id, commit_epoch)`.
     pub(super) async fn commit_version(
         &self,
@@ -207,7 +207,7 @@ impl OpenCell {
         VersionInfo::list(uploader.versions())
     }
 
-    /// cladefs: the IDs of the versions [`OpenCell::versions`] says, uploaded or not, unless its
+    /// cladefs: the IDs of the versions [`LiveCell::versions`] says, uploaded or not, unless its
     /// writer's head is busy this instant: what a test reads without awaiting, its daemon's state
     /// taken at one instant (board 15001).
     #[cfg(madsim)]
@@ -271,7 +271,7 @@ impl OpenCell {
         Ok(uploader.share_version(id, shared).await.map_err(upload_errno)?)
     }
 
-    /// cladefs: the version of its cell it is at, if it is one ([`OpenCell::open_version_at`]).
+    /// cladefs: the version of its cell it is at, if it is one ([`LiveCell::open_version_at`]).
     pub fn version(&self) -> Option<u64> {
         self.local.version()
     }
@@ -284,9 +284,21 @@ impl OpenCell {
         let path = path.as_ref();
         let kind = self.local.kind().ok_or(Errno::EINVAL)?;
         let url = self.local.bucket().ok_or(Errno::EINVAL)?;
-        Self::create_at_version(path, (url, kind), self.local.description(), id)
+        OpenCell::create_at_version(path, (url, kind), self.local.description(), id)
     }
 
+    /// cladefs: makes a version, uploaded, and opens it at `path` as [`LiveCell::open_version_at`]
+    /// does: for tests of forks of versions.
+    #[cfg(test)]
+    pub async fn uploaded_version_at(&self, path: impl AsRef<Path>) -> Result<u64, Error> {
+        let id = self.make_version(None).await?;
+        self.make_uploaded().await?;
+        host_fs::may_block(|| self.open_version_at(path, id))?;
+        Ok(id)
+    }
+}
+
+impl OpenCell {
     /// cladefs: makes a cell directory at `path` on `host`, of the version `id` of `description`,
     /// running `extra` before removing the `unmade` marker so a failure in `extra` (such as copying
     /// attached bases or public markers, board 5388) discards the directory rather than leaving it
@@ -333,15 +345,5 @@ impl OpenCell {
             id,
             || Ok(()),
         )
-    }
-
-    /// cladefs: makes a version, uploaded, and opens it at `path` as [`OpenCell::open_version_at`]
-    /// does: for tests of forks of versions.
-    #[cfg(test)]
-    pub async fn uploaded_version_at(&self, path: impl AsRef<Path>) -> Result<u64, Error> {
-        let id = self.make_version(None).await?;
-        self.make_uploaded().await?;
-        host_fs::may_block(|| self.open_version_at(path, id))?;
-        Ok(id)
     }
 }

@@ -172,27 +172,23 @@ pub async fn import_disk(
     let host = cladefs_core::Host::process();
     let keeping = cladefs_core::host_cell::keeping_on(host).map_err(Error::new)?;
     let of = CellOf::New(cladefs_core::host_cell::DEFAULT_TENANT);
-    import_disk_keeping_on(
-        host,
-        path.as_ref(),
-        (disk_size, of),
-        (source, reference),
-        options,
-        keeping,
-    )
-    .await
+    let path = path.as_ref();
+    let (size, from) = ((disk_size, of), (source, reference));
+    let live = import_disk_live(host, path, size, from, options, keeping).await?;
+    super::made_and_closed(host, path, live, options.make_version).await
 }
 
 /// Makes an `F_DISK` `BlockDevice` cell at `path` on `host` as [`import_disk`] does, the new cell
-/// `of` says, kept as `keeping` says.
-pub async fn import_disk_keeping_on(
+/// `of` says, kept as `keeping` says, and returns it whole, in memory: an initial version, which
+/// `options` may ask for, is its caller's to make.
+pub async fn import_disk_live(
     host: &std::sync::Arc<cladefs_core::Host>,
     path: &Path,
     (disk_size, of): (u64, CellOf),
     (source, reference): (&Path, Option<&str>),
     options: DiskImportOptions,
     keeping: local_cell::upload::Options,
-) -> Result<(cladefs_core::CellId, Option<u64>), Error> {
+) -> Result<std::sync::Arc<super::LiveCell>, Error> {
     if options.ephemeral && options.make_version {
         return Err(Error::new(Errno::EINVAL).context("an ephemeral disk cell has no versions"));
     }
@@ -306,35 +302,7 @@ pub async fn import_disk_keeping_on(
             .and_then(|res| res);
         #[cfg(madsim)]
         let written = host_fs::blocking_async(populate).await;
-        if let Err(err) = written {
-            cladefs_core::open_cell::release(open_cell).await;
-            unfinished.delete().await;
-            return Err(err);
-        }
-        let cell = open_cell.cell();
-        let version = if options.make_version {
-            match open_cell.make_version(None).await {
-                Ok(version) => Some(version),
-                Err(err) => {
-                    cladefs_core::open_cell::release(open_cell).await;
-                    unfinished.delete().await;
-                    return Err(err);
-                }
-            }
-        } else {
-            None
-        };
-        if let Err(errno) = cladefs_core::open_cell::release_checked(open_cell).await {
-            unfinished.delete().await;
-            return Err(Error::new(errno));
-        }
-        fail::fail_point!("cladefsd::publishing_import");
-        if let Err(err) = host_fs::blocking_async(|| Storage::made_on(host, path)).await {
-            unfinished.delete().await;
-            return Err(err);
-        }
-        unfinished.finish();
-        Ok((cell, version))
+        unfinished.finished(open_cell, written).await
     }
 }
 

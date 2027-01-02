@@ -383,7 +383,12 @@ pub(crate) async fn start(
     // Held by the abort too, while it looks for the cell's offer.
     let _taking = target::taking_cancelable(d, p.cell).await.map_err(errno)?;
     let path = cells::managed_cell_dir(d, p.cell).await.map_err(errno)?;
-    offer(d, &b, &p, &path).await
+    let offered = offer(d, &b, &p, &path).await;
+    if offered.is_err() {
+        // Closed perhaps, and not offered: it is left to the next hand-over, or to its VM.
+        cells::go_on_uploading(d, &path, cells::HAND_OVER_FIRST);
+    }
+    offered
 }
 
 /// Offers the cell of `p`, closed, its directory at `path`: it stays closed until its offer ends
@@ -394,7 +399,9 @@ async fn offer(
     p: &Plan,
     path: &Path,
 ) -> Result<(Digest32, Offer), Status> {
-    let _hold = cells::hold_cell_alone(d, path).await.map_err(errno)?;
+    // Whatever its bucket lacks goes with it.
+    let closed = cells::hold_closed(d, path);
+    let _hold = closed.await.map_err(errno)?;
     refuse_half_promoted(path).await?;
     let mut current = cladefs_core::caller::until_gone(held(b, p.cell))
         .await
@@ -781,9 +788,8 @@ pub(crate) async fn read(d: &Arc<Daemon>, req: ReadCellTailRequest) -> Result<Ta
                     if h.token != source_token || h.epoch != epoch || h.deleted() || h.shredded {
                         return Err(stale());
                     }
-                    let held = cells::pre_copy_hold(d, &path, cell, source_token, epoch)
-                        .await
-                        .map_err(errno)?;
+                    let of = cells::PreCopied::Persistent { token: source_token, epoch };
+                    let held = cells::pre_copy_hold(d, &path, cell, of).await.map_err(errno)?;
                     Ok((Some(Box::new(held) as Box<dyn Send>), None))
                 }
                 Mode::Ephemeral { source_inc, .. } => {
@@ -794,8 +800,8 @@ pub(crate) async fn read(d: &Arc<Daemon>, req: ReadCellTailRequest) -> Result<Ta
                     {
                         return Err(stale());
                     }
-                    let held =
-                        cells::pre_copy_ephemeral_hold(d, &path, cell).await.map_err(errno)?;
+                    let of = cells::PreCopied::Ephemeral;
+                    let held = cells::pre_copy_hold(d, &path, cell, of).await.map_err(errno)?;
                     Ok((Some(Box::new(held) as Box<dyn Send>), None))
                 }
             }

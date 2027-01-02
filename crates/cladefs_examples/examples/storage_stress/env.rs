@@ -412,7 +412,7 @@ impl StressEnv {
                 cladefs_core::ArenaChoice::Tenant(arena),
             )
             .for_host();
-            OpenCell::new(&cell_dir, opened, opening).await.map_err(anyhow::Error::from)
+            opening.opened(&cell_dir, opened).await.map_err(anyhow::Error::from)
         })?;
 
         let open_cell = Arc::new(open_cell);
@@ -478,7 +478,7 @@ impl StressEnv {
                 cladefs_core::ArenaChoice::Tenant(arena),
             )
             .for_host();
-            OpenCell::new(&cell_dir, opened, opening).await.map_err(anyhow::Error::from)
+            opening.opened(&cell_dir, opened).await.map_err(anyhow::Error::from)
         })?;
 
         let open_cell = Arc::new(open_cell);
@@ -587,7 +587,7 @@ impl StressEnv {
                 cladefs_core::ArenaChoice::Tenant(arena),
             )
             .for_host();
-            OpenCell::new(&cell_dir, opened, opening).await.map_err(anyhow::Error::from)
+            opening.opened(&cell_dir, opened).await.map_err(anyhow::Error::from)
         })?;
 
         let open_cell = Arc::new(open_cell);

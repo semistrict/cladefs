@@ -7,14 +7,9 @@
 use super::*;
 
 /// `open_cell`'s capacity, and the bytes it holds.
-pub(crate) fn capacity(open_cell: &OpenCell) -> Result<(u64, u64), Errno> {
+pub(crate) fn capacity(open_cell: &LiveCell) -> Result<(u64, u64), Errno> {
     let info = open_cell.info()?;
     Ok((info.capacity, info.capacity - info.available))
-}
-
-/// Sets `held`'s capacity to `capacity` bytes (disk-aware via [`set_open_capacity`]).
-pub(super) async fn set_capacity(held: &Arc<HeldCell>, capacity: u64) -> Result<(), Errno> {
-    set_open_capacity(&held.open_cell, capacity).await
 }
 
 /// Reads the persisted `BlockDevice` size of an open `Kind::Disk` cell read-only, returning `0`
@@ -271,58 +266,40 @@ pub(crate) async fn resize(
     new_capacity: u64,
 ) -> Result<(), Errno> {
     let key = cell_dir_key(&path);
-    daemon
-        .table
-        .resize_cell(
-            &key,
-            CLOSING_WAIT,
-            new_capacity,
-            |writer, cap| async move { writer.resize(cap).await },
-            |mut hold| {
-                let key = key.clone();
-                async move {
-                    let open_cell = match daemon.table.instance(&key) {
-                        Some(open_cell) => open_cell,
-                        None => {
-                            if let Some(held) = hold.take() {
-                                hold = Some(close_kept_for_caller(daemon, held).await?);
-                            }
-                            if !exists(&key).await? {
-                                return Err(Errno::ENOENT);
-                            }
-                            Arc::new(open_here(daemon, &key).await?)
-                        }
-                    };
-                    let here = Here::of(daemon, open_cell, hold);
-                    // For initialized `Kind::Disk` cells, compare resize requests against the
-                    // persisted `BlockDevice` size rather than the CoW-padded `OpenCell` quota
-                    // (board 15833).
-                    let logical_cap = if here.held().open_cell.kind() == Some(Kind::Disk) {
-                        match read_disk_image_size(&here.held().open_cell).await {
-                            Ok(size) if size > 0 => Some(size),
-                            Ok(_) => None,
-                            Err(errno) => {
-                                // Logged by the close itself; why it isn't resized is said.
-                                let _ = here.close().await;
-                                return Err(errno);
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                    Ok((here, logical_cap))
+    let sized = daemon.table.resize_cell(
+        &key,
+        CLOSING_WAIT,
+        new_capacity,
+        |writer, cap| async move { writer.resize(cap).await },
+        |hold| async {
+            let hold = Arc::new(hold.ok_or(Errno::EBUSY)?);
+            if hold.cell().is_none() && !exists(&key).await? {
+                return Err(Errno::ENOENT);
+            }
+            let open_cell = work_on(daemon, &key, &hold).await.map_err(|err| err.errno)?;
+            drop(hold);
+            // For initialized `Kind::Disk` cells, compare resize requests against the
+            // persisted `BlockDevice` size rather than the CoW-padded `OpenCell` quota
+            // (board 15833).
+            let logical = match open_cell.kind() {
+                Some(Kind::Disk) => read_disk_image_size(&open_cell).await,
+                _ => Ok(0),
+            };
+            match logical {
+                Ok(size) => Ok((open_cell, (size > 0).then_some(size))),
+                Err(errno) => {
+                    release(open_cell).await;
+                    Err(errno)
                 }
-            },
-            |(here, logical_cap)| {
-                let (cell_cap, used) = capacity(&here.held().open_cell)?;
-                Ok((logical_cap.unwrap_or(cell_cap), used))
-            },
-            async |(here, _), cap| set_capacity(here.held(), cap).await,
-            // Closed before those waiting to open it may (it once let them wait out CLOSING_WAIT:
-            // found by the cell table's Shuttle tests, TASK-44.6).
-            |(here, _)| here.close(),
-        )
-        .await
+            }
+        },
+        |(open_cell, logical)| {
+            let (quota, used) = capacity(open_cell)?;
+            Ok((logical.unwrap_or(quota), used))
+        },
+        async |(open_cell, _), capacity| set_open_capacity(open_cell, capacity).await,
+    );
+    sized.await
 }
 
 /// Verifies that every live private page in the attached `F_DISK` DAX window of the open cell at

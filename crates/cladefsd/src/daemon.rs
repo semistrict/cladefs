@@ -143,10 +143,12 @@ pub struct Daemon {
     pub(super) peers_work: drain::Work,
     /// Active peer gRPC transport server awaiting HTTP/2 response flush during drain (review 463 #2954).
     pub(super) peer_transport: drain::Work,
-    /// Detached cell teardown/discard/sync tasks handed off when an RPC caller disconnects or a
-    /// kept cell is evicted, awaited during drain before reporting shutdown complete (board 14867,
-    /// hotbed review 264 #1447).
+    /// Detached cell teardown/discard/sync tasks handed off when an RPC caller disconnects, awaited
+    /// during drain before reporting shutdown complete (board 14867, hotbed review 264 #1447).
     pub(super) cleanup_work: drain::Work,
+    /// Cells in memory that go once they are uploaded and nobody has them (`cells::live`), which a
+    /// drain waits for once nobody does.
+    pub(super) closing_work: drain::Work,
     /// cladefs: cells open in the daemon's process (`embedded`), counted for drain as connections
     /// are: a drain waits for their holders to let them go, and refuses more (board 13909).
     pub(super) embedded_work: drain::Work,
@@ -245,8 +247,6 @@ pub struct Daemon {
     pub(super) migration_idle: OnceLock<std::time::Duration>,
     /// Outgoing and incoming ephemeral cell migration state.
     pub(super) migrations: migration::State,
-    /// cladefs: its task uploading the cells nobody has open.
-    pub(crate) unattended: crate::unattended::State,
     /// cladefs: remote filesystem exports (`Serve9p`, board 16073) served through `unkernel`.
     pub(super) exports: crate::export::State,
     /// cladefs: its FUSE mount of disk cells, if `[fuse]` names one (board 16153).
@@ -302,6 +302,7 @@ const _: () = {
             peers_work,
             peer_transport,
             cleanup_work,
+            closing_work,
             embedded_work,
             #[cfg(not(madsim))]
             runtime,
@@ -345,7 +346,6 @@ const _: () = {
             peer_address,
             migration_idle,
             migrations,
-            unattended,
             exports,
             #[cfg(not(madsim))]
             fuse,
@@ -375,6 +375,7 @@ const _: () = {
         assert_send_sync(peers_work);
         assert_send_sync(peer_transport);
         assert_send_sync(cleanup_work);
+        assert_send_sync(closing_work);
         assert_send_sync(embedded_work);
         #[cfg(not(madsim))]
         assert_send_sync(runtime);
@@ -418,7 +419,6 @@ const _: () = {
         assert_send_sync(peer_address);
         assert_send_sync(migration_idle);
         assert_send_sync(migrations);
-        assert_send_sync(unattended);
         assert_send_sync(exports);
         #[cfg(not(madsim))]
         assert_send_sync(fuse);
@@ -460,6 +460,7 @@ impl Daemon {
             peers_work: drain::Work::new(),
             peer_transport: drain::Work::new(),
             cleanup_work: drain::Work::new(),
+            closing_work: drain::Work::new(),
             embedded_work: drain::Work::new(),
             #[cfg(not(madsim))]
             runtime: OnceLock::new(),
@@ -503,7 +504,6 @@ impl Daemon {
             peer_address: OnceLock::new(),
             migration_idle: OnceLock::new(),
             migrations: migration::State::new(),
-            unattended: crate::unattended::State::new(),
             exports: crate::export::State::default(),
             #[cfg(not(madsim))]
             fuse: crate::fuse::State::default(),

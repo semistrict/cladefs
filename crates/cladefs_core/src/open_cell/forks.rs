@@ -6,7 +6,7 @@
 
 use super::*;
 
-impl OpenCell {
+impl LiveCell {
     /// cladefs: forks the open cell, as of its last commit, made uploaded first, and returns the
     /// fork's cell: a new cell of `cell`, its ID the bucket's to give (`bucket_cell::objectid`,
     /// TASK-364), holding what it holds, whose open cell is a new directory at `path`, which
@@ -75,7 +75,7 @@ impl OpenCell {
         Ok(host_cell::new_cell(uploader.bucket(), tenant).await.map_err(upload_errno)?)
     }
 
-    /// cladefs: forks the open cell as [`OpenCell::fork`] does, to `cell`, whatever its ID: so the
+    /// cladefs: forks the open cell as [`LiveCell::fork`] does, to `cell`, whatever its ID: so the
     /// tests make a fork whose child's ID another cell took, which IDs given out by the bucket
     /// never are, to show a fork refuses it (`EEXIST`) and harms no other cell (TASK-79.82).
     pub async fn fork_to(&self, path: impl AsRef<Path>, cell: CellId) -> Result<(), Error> {

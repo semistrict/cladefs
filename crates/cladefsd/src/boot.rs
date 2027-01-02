@@ -389,7 +389,6 @@ pub(super) async fn boot_embedded_with_vars(
         if let Some(store) = peer_wal_store {
             crate::peer_wal::spawn_orphan_drainer(Arc::clone(daemon), store);
         }
-        crate::unattended::start(daemon)?;
         crate::boot_dir::delete_earlier(daemon)?;
 
         #[cfg(not(madsim))]

@@ -689,9 +689,8 @@ impl DiskPool {
     }
 
     /// The directory at `path` is `cell`'s, and `state`. One that is the cell from now on, as a
-    /// hand-over brought it, or left it here, holds commits that nobody uploads
-    /// ([`local_cell::Host::unattended`]): said here, where it becomes so, whoever has it do so.
-    /// One whose offer ended is as it was before it was offered: closed for a hand-over.
+    /// hand-over brought it, or left it here, holds commits that its bucket may lack
+    /// ([`local_cell::Host::unuploaded`]): said here, where it becomes so, whoever has it do so.
     pub(crate) fn set(&self, cell: CellId, path: &Path, state: CopyState) {
         let before = {
             let mut copies = self.copies.lock().unwrap();
@@ -705,8 +704,7 @@ impl DiskPool {
             }
         };
         match (before, state) {
-            (Some(CopyState::Staged), CopyState::Cell) => self.host.count_unattended(path, cell),
-            (Some(CopyState::Offered), CopyState::Cell) => {
+            (Some(CopyState::Staged | CopyState::Offered), CopyState::Cell) => {
                 self.host.count_handing_over(path, cell);
             }
             (_, CopyState::Left) => self.host.strike_closed(path),

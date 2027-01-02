@@ -404,7 +404,7 @@ impl SqliteEnv {
                 cladefs_core::ArenaChoice::Tenant(arena),
             )
             .for_host();
-            OpenCell::new(&cell_dir, opened, opening).await.unwrap()
+            opening.opened(&cell_dir, opened).await.unwrap()
         });
         (Arc::new(open_cell), cell_dir)
     }

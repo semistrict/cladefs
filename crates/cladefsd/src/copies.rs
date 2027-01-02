@@ -51,36 +51,11 @@ async fn head_of(bucket: &ObjectBucket, cell: CellId) -> Result<Option<Head>, Er
     head.map_err(|err| failed("reading the head of", cell, err))
 }
 
-async fn read_head_of(
-    bucket: &Arc<ObjectBucket>,
-    cell: CellId,
-) -> Result<Option<(cladefs_core::host_cell::BoundHead, Head)>, Errno> {
-    let read = bucket_cell::head::read(&**bucket, cell)
-        .await
-        .map_err(|err| failed("reading the head of", cell, err.into()))?;
-    let head = read.head().map_err(|err| failed("reading the head of", cell, err))?;
-    Ok(head.map(|head| {
-        (cladefs_core::host_cell::BoundHead::new(Arc::clone(bucket), cell, read), head)
-    }))
-}
-
-/// The head of `cell`, a live one, if the directory at `path` is the cell: the one it names,
-/// alongside its [`cladefs_core::host_cell::BoundHead`] so callers can reuse it only when the
-/// directory resolves to the same bucket instance and cell ID.
-pub(crate) async fn naming(
-    d: &Arc<Daemon>,
-    cell: CellId,
-    path: &Path,
-) -> Result<Option<(cladefs_core::host_cell::BoundHead, Head)>, Errno> {
-    let bucket = daemon_bucket_on(d)?;
-    let head = cladefs_core::caller::until_gone(read_head_of(&bucket, cell)).await;
-    let live = |head: &Head| !head.deleted() && !head.shredded && head.forking().is_none();
-    let here_id = d.boot_id();
-    let here = |head: &Head| {
-        head.copy == Some(copies::at(path))
-            && head.ephemeral_owner.is_none_or(|owner| owner == here_id)
-    };
-    Ok(head.ok_or(Errno::ECONNABORTED)??.filter(|(_, head)| live(head) && here(head)))
+/// Whether the directory at `path`, on one of `d`'s disks, is `cell`, a live one, as its head says.
+pub(crate) async fn is_named(d: &Arc<Daemon>, cell: CellId, path: &Path) -> Result<bool, Errno> {
+    let head = head_of(&*daemon_bucket_on(d)?, cell).await?;
+    let live = head.filter(|head| !head.deleted() && !head.shredded);
+    Ok(live.is_some_and(|head| head.copy == Some(copies::at(path))))
 }
 
 /// The directory of `cell` that its head names, if it is one of this daemon's: what a lookup asks
@@ -113,9 +88,9 @@ pub(crate) async fn settle(d: &Arc<Daemon>, cell: CellId) -> Result<Option<PathB
 }
 
 /// Takes `marker` out of the directory at `path`, held, which is the cell: here from now on, if a
-/// hand-over brought it.
+/// hand-over brought it; or as it was before it was offered, closed for a hand-over.
 pub(crate) async fn unmark(
-    d: &Daemon,
+    d: &Arc<Daemon>,
     pool: &DiskPool,
     cell: CellId,
     path: &Path,
@@ -123,13 +98,38 @@ pub(crate) async fn unmark(
 ) -> Result<(), Errno> {
     let (local, dir) = (Arc::clone(d.host.local()), path.to_owned());
     blocking(move || unmark_on(&local, &dir, marker)).await?;
-    pool.set(cell, path, CopyState::Cell);
+    let wait = if marker == STAGED { cells::GUEST_FIRST } else { cells::HAND_OVER_FIRST };
+    is_cell_again(d, pool, cell, path, wait).await?;
     let counts = &crate::migration::COUNTS;
     crate::migration::count(
         if marker == STAGED { &counts.moved_here } else { &counts.taken_back },
         1,
     );
     Ok(())
+}
+
+/// The directory at `path`, held, is the cell from now on, closed, as a hand-over had it: what it has
+/// that its bucket may lack goes there, unless somebody opens the cell within `wait`
+/// ([`cells::go_on_uploading`]).
+async fn is_cell_again(
+    d: &Arc<Daemon>,
+    pool: &DiskPool,
+    cell: CellId,
+    path: &Path,
+    wait: Duration,
+) -> Result<(), Errno> {
+    pool.set(cell, path, CopyState::Cell);
+    match cells::never_uploads(path).await? {
+        true => host_fs::blocking_async(|| d.host.local().strike_closed(path)).await,
+        false => cells::go_on_uploading(d, path, wait),
+    }
+    Ok(())
+}
+
+/// Whether the directory at `path` is `cell` here, as far as is known without a read of its head: no
+/// hand-over closed or brought it.
+pub(crate) fn is_the_cell(d: &Daemon, cell: CellId, path: &Path) -> bool {
+    d.disk_pool().is_none_or(|pool| pool.state(cell, path) == Some(CopyState::Cell))
 }
 
 /// Whether the cell directory at `path` is closed for a hand-over: only an opening for a guest
@@ -153,10 +153,7 @@ pub(crate) async fn reclaim(d: &Arc<Daemon>, path: &Path) -> Result<(), Errno> {
     let Some(cell) = DiskPool::cell_at(path).filter(|_| is_offered(d, path)) else { return Ok(()) };
     match HandOver::of(path, OFFERED).await? {
         Some(said) => take_back(d, cell, path, &said).await?.map_or(Err(Errno::ENOENT), Ok),
-        None => {
-            pool(d)?.set(cell, path, CopyState::Cell);
-            Ok(())
-        }
+        None => is_cell_again(d, pool(d)?, cell, path, cells::HAND_OVER_FIRST).await,
     }
 }
 
@@ -340,7 +337,7 @@ async fn swept(
             // During final drain (after `calls_work` and `peers_stopped`), no handover plan can
             // outlive this daemon: atomically withdraw the standing offer on `<C>head` so local
             // commits upload before exit (or, if a target already landed the swap, let the next
-            // `unattended::settled` pass observe the moved head and settle this copy).
+            // pass of [`settle_all`] observe the moved head and settle this copy).
             (Some(offered), Some(_)) if mode == SweepMode::Draining => {
                 if take_back(d, cell, path, offered).await?.is_none() {
                     log::info!(
@@ -381,7 +378,7 @@ async fn swept(
 /// sent by a prior crashed daemon on this disk could still land against the unchanged `head.swaps`.
 /// Advancing `head.swaps` via `withdraw` on the current owner's copy atomically fences any such
 /// in-flight move (`Error::Stale`); if the head already moved before our fence landed, keep the
-/// directory so the next `unattended::settled` pass re-reads `<C>head`, unmarks `STAGED` if this
+/// directory so the next pass of [`settle_all`] re-reads `<C>head`, unmarks `STAGED` if this
 /// copy now owns the cell, and uploads its commits.
 async fn fence_and_remove_staged(
     d: &Arc<Daemon>,
@@ -611,11 +608,38 @@ pub(crate) async fn sweep_each(d: &Arc<Daemon>, cells: Vec<CellId>) {
     sweep_each_with(d, cells, SweepMode::Live).await;
 }
 
-/// Final-drain sweep used by [`crate::unattended::finish`] once `calls_work` and `peers_stopped`
-/// have completed: withdraws standing offers on cells still owned here (so unuploaded commits
-/// upload before exit) and fences then removes unlanded staged copies (`Fate::Wait`).
-pub(crate) async fn sweep_each_draining(d: &Arc<Daemon>, cells: Vec<CellId>) {
-    sweep_each_with(d, cells, SweepMode::Draining).await;
+/// Sweeps, for a drain, the cells with commits that the bucket may lack in a directory that a
+/// hand-over closed or brought: what is the cell here goes on uploading, and the rest is another
+/// host's to see to. Once, while peers' calls may still bring one; or, in the `last` pass, once
+/// nothing does, as no plan outlives this daemon, until each is settled: a standing offer of a cell
+/// still owned here is withdrawn, and a staged copy that never landed fenced, and removed.
+pub(crate) async fn settle_all(d: &Arc<Daemon>, last: bool) {
+    /// How long after a look at what is left unsettled the last pass looks again.
+    const AGAIN: Duration = Duration::from_millis(50);
+    let Some(pool) = d.disk_pool() else { return };
+    let lacks = |copy: &CellCopy| {
+        matches!(copy.state, CopyState::Offered | CopyState::Staged)
+            && d.host.local().unattended_at(&copy.path).is_some()
+    };
+    let unsettled = async || {
+        host_fs::blocking_async(|| {
+            let mut cells = pool.unsettled();
+            cells.retain(|&cell| pool.copies(cell).iter().any(lacks));
+            cells
+        })
+        .await
+    };
+    if !last {
+        return sweep_each_with(d, unsettled().await, SweepMode::Live).await;
+    }
+    loop {
+        let cells = unsettled().await;
+        if cells.is_empty() {
+            return;
+        }
+        sweep_each_with(d, cells, SweepMode::Draining).await;
+        tokio::time::sleep(AGAIN).await;
+    }
 }
 
 async fn sweep_each_with(d: &Arc<Daemon>, cells: Vec<CellId>, mode: SweepMode) {

@@ -2,16 +2,18 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! cladefs: every commit a host holds that the bucket lacks is uploaded, whether or not a guest opens
-//! its cell there (boards 20186, 19969), as of a cell a hand-over moved in. What a host has of its
-//! cells goes with its daemon, so a drain that answers Ok says that every commit is in the bucket:
-//! each scene here drops the host then, and reads all that was answered on another.
+//! cladefs: every commit a host holds that the bucket lacks is uploaded, whether or not a guest has
+//! its cell open there (boards 20186, 19969), as of a cell a hand-over moved in. What a host has of
+//! its cells goes with its daemon, so a drain that answers Ok says that every commit is in the
+//! bucket: each scene here drops the host then, and reads all that was answered on another.
 //!
-//! The bucket is out of reach as the last commits are made, so that no host can have uploaded them
-//! before the move.
+//! The bucket is out of reach as the last commits are made, and takes no cell's data from then on
+//! until the cell moved, or its host is asked to upload it: so no host can have uploaded them before.
 
 use super::cold_base::wan_world;
-use super::post_copy::{arm, made_cell, quiesce_at, receive_cell_at, serving, start_at};
+use super::post_copy::{
+    arm, holds_data, made_cell, quiesce_at, receive_cell_at, serving, start_at,
+};
 use super::*;
 use bucket_cell::faults::{Gate, Odds};
 use bucket_cell::head;
@@ -78,9 +80,15 @@ struct Written {
     cell: u64,
     level: FsyncLevel,
     blocks: BTreeMap<u64, Vec<u8>>,
+    /// The address of a Wal cell's backup peer, as of its last writer here.
+    backup: Option<String>,
 }
 
 impl Written {
+    fn new(cell: u64, level: FsyncLevel) -> Self {
+        Self { cell, level, blocks: BTreeMap::new(), backup: None }
+    }
+
     fn id(&self) -> CellId {
         CellId { tenant: 0, id: self.cell }
     }
@@ -105,7 +113,8 @@ async fn write_with_a_peer(guest: &Guest, cell: &mut Written, bucket: &ObjectBuc
     let bound = Bound::new(UPLOADED_WITHIN);
     while cell.level == FsyncLevel::Wal {
         let head = head::get(bucket, cell.id()).await.unwrap().unwrap();
-        if head.wal_peer.is_some_and(|peer| peer.epoch == head.epoch) {
+        if let Some(peer) = head.wal_peer.filter(|peer| peer.epoch == head.epoch) {
+            cell.backup = Some(peer.addr);
             break;
         }
         assert!(!bound.passed(), "no backup peer: {bound}");
@@ -150,7 +159,7 @@ impl Scene {
         let mut writing = Vec::new();
         for _ in 0..count {
             let cell = made_cell(&self.manager, CellKind::Disk, level).await;
-            let mut written = Written { cell, level, blocks: BTreeMap::new() };
+            let mut written = Written::new(cell, level);
             let bucket = self.bucket.clone();
             let first = async move {
                 let guest = guest().await;
@@ -170,15 +179,22 @@ impl Scene {
         self.node(SOURCE).spawn(last).await.unwrap()
     }
 
-    /// A cell of `level` closed at the source with its last commits not uploaded, and the plan of its
-    /// move, as its VM manager makes it; the bucket within reach again.
+    /// A cell of `level` whose VM went at the source, its last commits not uploaded, and the plan of
+    /// its move, as its VM manager makes it. The bucket is within reach again, but takes no cell's
+    /// data until the cell arrived somewhere, or its host is to upload it ([`Self::may_upload`]).
     async fn closed(&self, level: FsyncLevel) -> (Written, CellHandover) {
         let (written, guest) = self.writing(level, 1).await.remove(0);
         let plan = self.quiesced(&written, guest).await;
-        self.gate.set(Odds::NONE);
         let stat = self.stat(SOURCE, &written).await.expect("the source's cell");
         assert!(stat.uploaded < stat.committed, "the source uploaded all of it: {stat:?}");
+        self.gate.hold_writes(Some(holds_data));
+        self.gate.set(Odds::NONE);
         (written, plan)
+    }
+
+    /// The bucket takes the cells' data again.
+    fn may_upload(&self) {
+        self.gate.hold_writes(None);
     }
 
     /// Closes `cell`, which `guest` has open at the source, for a move, as its VM manager does: the
@@ -210,6 +226,7 @@ impl Scene {
         let request = AbortCellHandoverRequest { plan: Some(plan) };
         let abort = async move { connect(SOURCE).await.abort_cell_handover(request).await };
         self.manager.spawn(abort).await.unwrap().unwrap();
+        self.may_upload();
     }
 
     /// Moves the cell of `plan` from host `from` to host `to`.
@@ -225,6 +242,7 @@ impl Scene {
     async fn received(&self, offered: ReceiveCellHandoverRequest, to: u8) {
         let moved = async move { drop(receive_cell_at(to, offered).await.unwrap()) };
         self.manager.spawn(moved).await.unwrap();
+        self.may_upload();
     }
 
     /// What `host` says of `cell`, not opened: none of one that moved in and that no writer here has
@@ -241,6 +259,7 @@ impl Scene {
 
     /// Waits until `host` uploaded every commit of `cell` it holds.
     async fn uploaded(&self, host: u8, cell: &Written) {
+        self.may_upload();
         let bound = Bound::new(UPLOADED_WITHIN);
         loop {
             let stat = self.stat(host, cell).await;
@@ -254,6 +273,7 @@ impl Scene {
 
     /// Drains `host`'s daemon, as SIGTERM does, within `most`: whether it exits 0, or what is left.
     async fn drained(&self, host: u8, most: Duration) -> Result<(), Left> {
+        self.may_upload();
         self.node(host).spawn(async move { serving().await.drain(most).await }).await.unwrap()
     }
 
@@ -404,9 +424,9 @@ async fn a_drain_amid_a_boot_leaves_no_commit() {
 }
 
 /// The backup peer of `cell`, and the two other hosts of the four that aren't its source.
-async fn around(scene: &Scene, cell: &Written) -> (u8, [u8; 2]) {
-    let named = scene.head(cell).await.wal_peer.expect("a backup peer");
-    let is_backup = |&host: &u8| peer(host).to_string() == named.addr;
+fn around(cell: &Written) -> (u8, [u8; 2]) {
+    let named = cell.backup.as_ref().expect("a backup peer");
+    let is_backup = |&host: &u8| peer(host).to_string() == *named;
     let (backup, others): (Vec<u8>, Vec<u8>) = (2..=4).partition(is_backup);
     (backup[0], others.try_into().unwrap())
 }
@@ -416,7 +436,7 @@ async fn around(scene: &Scene, cell: &Written) -> (u8, [u8; 2]) {
 async fn a_moved_cell_outlives_its_backup_peer(guest_opens: bool) {
     let scene = Scene::new(4).await;
     let (mut cell, plan) = scene.closed(FsyncLevel::Wal).await;
-    let (backup, [target, reader]) = around(&scene, &cell).await;
+    let (backup, [target, reader]) = around(&cell);
     let offered = scene.offered(plan, SOURCE).await;
     scene.gone(backup).await;
     scene.received(offered, target).await;
@@ -444,75 +464,22 @@ async fn a_guest_needs_no_lost_backup_peer() {
 async fn a_moved_cells_backup_peer_can_drain() {
     let scene = Scene::new(4).await;
     let (cell, plan) = scene.closed(FsyncLevel::Wal).await;
-    let (backup, [target, reader]) = around(&scene, &cell).await;
+    let (backup, [target, reader]) = around(&cell);
     scene.moves(plan, SOURCE, target).await;
     scene.retired(backup).await;
     scene.retired(target).await;
     scene.found_by(reader, &cell).await;
 }
 
-/// A backup peer that drains takes the cell of a writer that closed it, to upload what it has, and
-/// goes with its disk amid that, or once it is done: the cell is the writer's host's still, whose
-/// drain uploads it.
+/// The backup peer of a cell in memory at its host, no VM having it, drains and goes with its disk:
+/// the cell is its host's still, whose drain uploads it.
 #[madsim::test]
-async fn a_backup_peer_that_uploads_leaves_the_cell_to_its_host() {
+async fn a_backup_peer_that_goes_leaves_the_cell_to_its_host() {
     let scene = Scene::new(4).await;
-    let (cell, plan) = scene.closed(FsyncLevel::Wal).await;
-    let (backup, [_, reader]) = around(&scene, &cell).await;
-    let epoch = plan.cells[0].writer_epoch;
+    let (cell, _plan) = scene.closed(FsyncLevel::Wal).await;
+    let (backup, [_, reader]) = around(&cell);
     let draining = scene.node(backup).spawn(async { serving().await.drain(DRAIN).await });
-    let bound = Bound::new(UPLOADED_WITHIN);
-    while scene.head(&cell).await.epoch == epoch {
-        assert!(!bound.passed(), "the backup peer took no cell: {bound}");
-        madsim::time::sleep(Duration::from_millis(1)).await;
-    }
-    a_while(Duration::from_millis(20)).await;
-    scene.gone(backup).await;
-    drop(draining);
-    scene.retired(SOURCE).await;
-    scene.found_by(reader, &cell).await;
-}
-
-/// Regression test for review rev_Hd1h0vIN4DzcIBd- (#1/#4): if a backup peer's orphan self-drain
-/// retries after a transient upload failure (bumping `<C>head.epoch` to `E + 2` or higher while
-/// keeping `head.copy` on `SOURCE` and `head.wal_peer.epoch == E`), and the backup peer then dies
-/// permanently before uploading, `SOURCE` must still recognize its own closed log as whole and
-/// upload every commit without requiring `declare-wal-lost`.
-#[madsim::test]
-async fn a_backup_peer_that_retries_orphan_drain_leaves_the_cell_to_its_host() {
-    struct ClearFailpoint(&'static str);
-    impl Drop for ClearFailpoint {
-        fn drop(&mut self) {
-            fail::remove(self.0);
-        }
-    }
-
-    let scene = Scene::new(4).await;
-    bucket_cell::buggify::disable();
-    let (cell, plan) = scene.closed(FsyncLevel::Wal).await;
-    let (backup, [_, reader]) = around(&scene, &cell).await;
-    let epoch = plan.cells[0].writer_epoch;
-
-    // Force orphan self-drain uploads to fail so `backup` takes the head at least twice
-    // (`E -> E + 1 -> E + 2`) before dying.
-    let _clear = ClearFailpoint("upload::gather");
-    fail::cfg("upload::gather", "return").unwrap();
-    let draining = scene.node(backup).spawn(async { serving().await.drain(DRAIN).await });
-    let bound = Bound::new(UPLOADED_WITHIN);
-    while scene.head(&cell).await.epoch < epoch + 2 {
-        assert!(!bound.passed(), "backup peer did not retry orphan drain to epoch >= E+2: {bound}");
-        madsim::time::sleep(Duration::from_millis(10)).await;
-    }
-    let mid = scene.head(&cell).await;
-    assert_eq!(
-        mid.wal_peer.as_ref().map(|p| p.epoch),
-        Some(epoch),
-        "repeated orphan self-drain must preserve wal_peer.epoch"
-    );
-    drop(_clear);
-
-    // Permanently lose the backup peer after >= 2 unseen orphan takes: `SOURCE` still holds the
-    // whole closed log and must drain cleanly without operator loss declaration.
+    a_while(Duration::from_secs(2)).await;
     scene.gone(backup).await;
     drop(draining);
     scene.retired(SOURCE).await;
@@ -525,7 +492,7 @@ async fn a_backup_peer_that_retries_orphan_drain_leaves_the_cell_to_its_host() {
 async fn a_moved_cell_and_its_backup_peer_can_drain_together() {
     let scene = Scene::new(4).await;
     let (cell, plan) = scene.closed(FsyncLevel::Wal).await;
-    let (backup, [target, reader]) = around(&scene, &cell).await;
+    let (backup, [target, reader]) = around(&cell);
     scene.moves(plan, SOURCE, target).await;
     futures::join!(scene.retired(backup), scene.retired(target));
     scene.found_by(reader, &cell).await;
@@ -600,9 +567,10 @@ async fn a_drain_in_an_outage_says_what_it_left(level: FsyncLevel) {
 }
 of_each_level!(a_drain_in_an_outage_says_what_it_left);
 
-/// A cell closed for a move that is given up, or never begun, is the source's to upload.
+/// A cell whose VM went for a move that is given up, or never begun, is the source's to upload. A
+/// Wal cell's backup peer is let go with that, and drains as well.
 async fn a_drain_uploads_a_cell_that_never_moved(level: FsyncLevel) {
-    let scene = Scene::new(3).await;
+    let scene = Scene::new(4).await;
     let (cell, plan) = scene.closed(level).await;
     match madsim::rand::random::<u8>() % 3 {
         0 => {}
@@ -613,7 +581,14 @@ async fn a_drain_uploads_a_cell_that_never_moved(level: FsyncLevel) {
         }
     }
     scene.retired(SOURCE).await;
-    scene.found_by(3, &cell).await;
+    assert_eq!(scene.head(&cell).await.wal_peer, None);
+    let mut reader = 3;
+    if level == FsyncLevel::Wal {
+        let (backup, others) = around(&cell);
+        scene.retired(backup).await;
+        reader = others[0];
+    }
+    scene.found_by(reader, &cell).await;
 }
 of_each_level!(a_drain_uploads_a_cell_that_never_moved);
 
@@ -664,7 +639,7 @@ async fn a_cell_moved_as_it_was_made_holds_up_no_drain(level: FsyncLevel) {
         };
         let making = async move { connect(SOURCE).await.create_cell(request).await };
         let made = scene.manager.spawn(making).await.unwrap().unwrap().into_inner();
-        let cell = Written { cell: made.cell, level, blocks: BTreeMap::new() };
+        let cell = Written::new(made.cell, level);
         scene.moves(plan(&cell, MADE, 0, 0), SOURCE, 2).await;
         let left_so = scene.head(&cell).await.mid_take();
         moved.push(cell);
@@ -685,9 +660,9 @@ async fn a_cell_moved_as_it_was_made_holds_up_no_drain(level: FsyncLevel) {
 }
 of_each_level!(a_cell_moved_as_it_was_made_holds_up_no_drain);
 
-/// A guest opens a cell just moved as its upload is due, and closes it for a move on, its last
-/// commits not uploaded: the upload leaves it to the hand-over, whose plan goes by the epoch that
-/// guest wrote in.
+/// A guest opens a cell just moved as its upload is due, and goes for a move on, its last commits
+/// not uploaded: the upload goes on in the epoch that guest wrote in, by which the hand-over's plan
+/// goes.
 async fn a_guest_closes_a_moved_cell_as_its_upload_is_due(level: FsyncLevel) {
     let scene = Scene::new(3).await;
     let (mut cell, first) = scene.closed(level).await;
@@ -727,7 +702,7 @@ async fn nobody_waits_for_an_upload(wants: Wants) {
     let (bucket, link) = wan_world();
     let scene = Scene::of(4, Kept::peer_wal(4), (bucket, gate)).await;
     let cell = made_cell(&scene.manager, CellKind::Disk, FsyncLevel::Ordered).await;
-    let mut cell = Written { cell, level: FsyncLevel::Ordered, blocks: BTreeMap::new() };
+    let mut cell = Written::new(cell, FsyncLevel::Ordered);
     let slow = link.clone();
     let writing = async move {
         let guest = guest().await;
@@ -754,7 +729,14 @@ async fn nobody_waits_for_an_upload(wants: Wants) {
             Wants::Placement => {
                 let request = PlaceCellRequest { cell: id, token: MADE + 3, ..Default::default() };
                 let placing = async move { connect(2).await.place_cell(request).await };
-                scene.manager.spawn(placing).await.unwrap().map(drop)
+                scene.manager.spawn(placing).await.unwrap().unwrap();
+                // Placed as it is in memory: nothing it was told is undone, and its guest has it.
+                let request = PlaceCellRequest { cell: id, token: MADE + 2, ..Default::default() };
+                let placing = async move { connect(2).await.place_cell(request).await };
+                let late = scene.manager.spawn(placing).await.unwrap().unwrap_err();
+                assert_eq!(errno(&late), Some(cladefs::Errno::ESTALE), "{late}");
+                scene.has(2, &cell).await;
+                Ok(())
             }
             Wants::Move => {
                 scene.moves(plan(&cell, MADE + 2, 0, 0), 2, 3).await;
@@ -798,15 +780,15 @@ async fn a_guest_waits_for_no_upload() {
 }
 
 /// Board 17949 / nightly `drain_wedge`: another host calls `PlaceCell` at a higher token while
-/// this host holds the previous placement's closed directory with unuploaded commits. `place_token`
-/// clears the old directory from `head.copy`, and unattended upload strikes any permanently fenced
-/// directory instead of looping on `ESTALE` until the drain bound expires.
+/// this host has the cell of the previous placement, no VM having it, with commits not uploaded.
+/// `place_token` clears the old directory from `head.copy`, and this host lets the cell go, fenced
+/// for good, rather than trying again until the drain's bound.
 #[madsim::test]
 async fn a_foreign_placement_holds_up_no_drain() {
     let scene = Scene::new(3).await;
     bucket_cell::buggify::disable();
     let id = made_cell(&scene.manager, CellKind::Disk, FsyncLevel::Ordered).await;
-    let mut cell = Written { cell: id, level: FsyncLevel::Ordered, blocks: BTreeMap::new() };
+    let mut cell = Written::new(id, FsyncLevel::Ordered);
     // Give host 2 its own local directory for `cell`, then return the cell to `SOURCE` at a higher
     // token and commit there with the bucket out of reach before its guest closes it.
     let create_on_2 = CreateCellRequest {
@@ -871,8 +853,8 @@ async fn a_foreign_placement_holds_up_no_drain() {
     assert_eq!((after.epoch, after.copy, after.token), (fenced.epoch, fenced.copy, fenced.token));
 }
 
-/// Placing a host's own directory at a higher token keeps its `head.copy` so its drain still uploads
-/// the unuploaded commits that directory holds.
+/// A cell in memory placed on its host anew, at a higher token, goes on as it is: its `head.copy`
+/// stays, and its host's drain uploads the commits it had.
 #[madsim::test]
 async fn a_same_host_placement_still_uploads_on_drain() {
     let scene = Scene::new(3).await;
@@ -891,10 +873,10 @@ async fn a_same_host_placement_still_uploads_on_drain() {
     scene.found_by(2, &cell).await;
 }
 
-/// Board 20751: repeated transient errors during SIGTERM drain must not back off into a
-/// multi-second sleep that overshoots the 3 s drain audit window once errors clear.
+/// Board 20751: a cell whose disk fails as its host drains is uploaded soon after the disk is back,
+/// however often its upload failed by then: no wait between two tries outlasts the drain's audit.
 #[madsim::test]
-async fn transient_unattended_glitches_finish_within_drain_audit() {
+async fn a_disk_back_within_a_drain_holds_it_up_no_longer() {
     let scene = Scene::new(3).await;
     bucket_cell::buggify::disable();
     let (cell, _plan) = scene.closed(FsyncLevel::Ordered).await;
@@ -907,10 +889,8 @@ async fn transient_unattended_glitches_finish_within_drain_audit() {
         })
         .await
         .unwrap();
-    // Inject transient EIOs on the unattended directory for the first 2.6 s of drain (six retries
-    // under 100 ms..1 s), then revive it. With a 1 s draining backoff cap, the retry at t=2.5 s
-    // fails and sleeps until t=3.5 s (past the 3 s audit bound); with a 200 ms cap, unattended
-    // retries promptly once errors clear and finishes within 3 s.
+    // The disk fails for the first 2.6 s of the drain. Were a wait between two tries up to 1 s, the
+    // try at 2.5 s would be the last before the 3 s are over; it is 200 ms at most.
     let node = scene.node(SOURCE).id();
     host_fs::faults::kill_disk(node, &path);
     let revive_path = path.clone();
@@ -921,66 +901,10 @@ async fn transient_unattended_glitches_finish_within_drain_audit() {
     scene
         .drained(SOURCE, Duration::from_secs(3))
         .await
-        .unwrap_or_else(|left| panic!("transient glitches wedged drain past 3 s: {left}"));
+        .unwrap_or_else(|left| panic!("the drain outlasted the disk's failure: {left}"));
     scene.gone(SOURCE).await;
     restore.await.unwrap();
     scene.found_by(2, &cell).await;
-}
-
-/// Regression test for ci-d554adc1 (Cluster A): if a `Fsync::Wal` cell's close is cut short before
-/// `detach_wal_unless_cut` clears `<C>head.wal_peer`, even when every commit is already in the
-/// bucket (`last_commit <= head_acknowledged`), `Shared::account` must keep it on `unuploaded` and
-/// `unattended::upload` must reopen and detach `wal_peer` so both the owner and backup peer drain
-/// cleanly.
-#[madsim::test]
-async fn cut_short_wal_close_with_uploaded_commits_still_detaches_on_drain() {
-    let scene = Scene::new(3).await;
-    bucket_cell::buggify::disable();
-    let cell = made_cell(&scene.manager, CellKind::Disk, FsyncLevel::Wal).await;
-    let mut written = Written { cell, level: FsyncLevel::Wal, blocks: BTreeMap::new() };
-    let bucket = scene.bucket.clone();
-    let written = scene
-        .node(SOURCE)
-        .spawn(async move {
-            let guest = guest().await;
-            guest.open_cell(written.id()).await.unwrap();
-            write_with_a_peer(&guest, &mut written, &bucket).await;
-            // Ensure every commit is already cold-acknowledged in the bucket before cutting close.
-            guest.commit(Commit::Uploaded).await.unwrap();
-            let held = serving().await.simulated_open_cell(written.id()).await.unwrap();
-            let cut = held.cut_short().expect("wal cell has an uploader");
-            drop(held);
-            cut();
-            guest.close();
-            written
-        })
-        .await
-        .unwrap();
-    // Wait for the cut-short close uploader to exit; `<C>head.wal_peer` is still set.
-    let bound = Bound::new(UPLOADED_WITHIN);
-    loop {
-        let uploaders = scene
-            .node(SOURCE)
-            .spawn(async { *cladefs_core::bucket::uploaders_on(serving().await.host()).borrow() })
-            .await
-            .unwrap();
-        if uploaders == 0 {
-            break;
-        }
-        assert!(!bound.passed(), "cut-short uploader never stopped: {bound}");
-        madsim::time::sleep(Duration::from_millis(10)).await;
-    }
-    let backup =
-        scene.head(&written).await.wal_peer.expect("cut-short close left wal_peer attached");
-    let backup_host = (2..=3)
-        .find(|&h| peer(h).to_string() == backup.addr)
-        .expect("backup peer matches a cluster host");
-    let reader = if backup_host == 2 { 3 } else { 2 };
-
-    scene.retired(SOURCE).await;
-    assert_eq!(scene.head(&written).await.wal_peer, None);
-    scene.retired(backup_host).await;
-    scene.found_by(reader, &written).await;
 }
 
 /// Regression test for ci-d554adc1 (Cluster F): when a persistent cell's source directory has lost
@@ -996,6 +920,8 @@ async fn finish_cell_handover_refuses_stale_when_source_copy_remains_unmarked() 
     let _offered = scene.offered(plan.clone(), SOURCE).await;
     // Reclaiming the cell on SOURCE unmarks `OFFERED` and returns the copy to `CopyState::Cell`.
     scene.has(SOURCE, &cell).await;
+    // Ordered, what the bucket lacks as another host takes the cell is lost.
+    scene.uploaded(SOURCE, &cell).await;
     // Host 2 takes the cell via `CreateCell(taking)`, advancing `<C>head` off SOURCE's copy.
     scene.found_by(2, &cell).await;
 

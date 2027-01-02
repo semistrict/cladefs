@@ -138,7 +138,7 @@ use scope::{AuthorizedCell, TenantScope};
 // The fields needed by opening are visible to the server, but only these
 // grant checks can issue a capability.
 mod scope {
-    use super::{Connection, Errno, Path, cells};
+    use super::{Arc, Connection, Errno, Path, cells};
 
     /// A name checked against this socket's grant, including its access mode.
     pub(super) struct AuthorizedCell {
@@ -152,7 +152,7 @@ mod scope {
         pub(super) path: &'a Path,
         pub(super) named_cell: Option<cladefs_core::CellId>,
         pub(super) read_only: bool,
-        pub(super) hold: &'a cells::Hold,
+        pub(super) hold: &'a Arc<cells::Hold>,
         _checked: (),
     }
 
@@ -180,7 +180,7 @@ mod scope {
         pub(super) fn scope<'a>(
             &self,
             path: &'a Path,
-            hold: &'a cells::Hold,
+            hold: &'a Arc<cells::Hold>,
             named_cell: Option<cladefs_core::CellId>,
             read_only: bool,
         ) -> Result<TenantScope<'a>, Errno> {
@@ -552,12 +552,9 @@ impl Connection {
         true
     }
 
-    /// Its hold of its cell, if it writes it.
-    fn hold(&self) -> Option<Arc<cells::Hold>> {
-        match &*self.phase.with(Mutex::lock) {
-            Phase::Writing(hold) => Some(hold.clone()),
-            Phase::Unopened | Phase::Opening | Phase::Reading => None,
-        }
+    /// Whether it writes its cell.
+    fn writes(&self) -> bool {
+        matches!(*self.phase.with(Mutex::lock), Phase::Writing { .. })
     }
 
     // A version's arena belongs to the reader. The connection's original
@@ -839,7 +836,7 @@ impl Connection {
                     });
                     // cladefs: a writer's copies on write (backlog doc-13), in its VM process
                     // (doc-26).
-                    if !*copying || self.hold().is_none() {
+                    if !*copying || !self.writes() {
                         return Err(Errno::EINVAL);
                     }
                     open_cell.prepare_copying_dax_window(*size, stage).map_err(|err| {

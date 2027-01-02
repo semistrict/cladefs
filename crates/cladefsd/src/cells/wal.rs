@@ -6,111 +6,39 @@
 
 use super::*;
 
-/// Final local barrier while the VM is paused. A closing uploader can now
-/// leave its tail for the receiver or for the original writer on abort.
+/// Final local barrier while the VM is paused: the epoch of the last commit of the cell at `path`, now
+/// local, and its writer's, which a hand-over of it names.
 pub(crate) async fn quiesce_handover(
     daemon: &Arc<Daemon>,
     path: &Path,
     token: u64,
 ) -> Result<(u64, u64), Errno> {
-    let (writer, open) = writer_by_connection(daemon, path).ok_or(Errno::ENOENT)?;
-    let result = async {
-        if !matches!(
-            open.kind(),
-            Some(bucket_cell::cell::Kind::Disk | bucket_cell::cell::Kind::Sqlite)
-        ) || open.is_ephemeral()
-            || placement_token_on(daemon, path)? != token
-        {
-            return Err(Errno::ESTALE);
-        }
-        if let Some(writer) = writer {
-            writer.drain_pending().await?;
-        }
-        let cut = open.cut_for_hand_over().ok_or(Errno::ENOTSUP)?;
-        let committed = open.make_local().await?;
-        let writer_epoch = open.writer_epoch().ok_or(Errno::EAGAIN)?;
-        cut();
-        Ok((committed, writer_epoch))
+    let writer = daemon.table.writer(&cell_dir_key(path)).filter(|writer| !writer.going());
+    let writer = writer.ok_or(Errno::ENOENT)?;
+    let live = Arc::clone(writer.cell().ok_or(Errno::ENOENT)?.live());
+    if !matches!(live.kind(), Some(Kind::Disk | Kind::Sqlite))
+        || live.is_ephemeral()
+        || placement_token_on(daemon, path)? != token
+    {
+        return Err(Errno::ESTALE);
     }
-    .await;
-    release_or_behind(daemon, open).await?;
-    result
+    writer.drain_pending().await?;
+    let committed = live.make_local().await?;
+    let writer_epoch = live.writer_epoch().ok_or(Errno::EAGAIN)?;
+    Ok((committed, writer_epoch))
 }
 
-pub(super) async fn uploaded_and_detach<S>(open_cell: &Arc<S>) -> Result<(), Errno>
-where
-    S: Borrow<OpenCell> + Send + Sync + 'static,
-{
-    // Wait for cold upload of commits as of this `SyncCell` call without detaching or closing the
-    // Peer WAL replicator on a live open cell (review #1540 #6487): detaching while open would
-    // permanently disable fast peer replication and could drop commits peer-acked after `uploaded`.
-    uploaded(open_cell).await
-}
-
-/// Waits until every commit of the cell at `path` on `daemon` is in the daemon's bucket.
-pub(crate) async fn sync(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Errno> {
-    if let Some((writer, open_cell)) = writer_by_connection(daemon, &path) {
-        let synced = cladefs_core::caller::until_gone(async {
-            if let Some(writer) = writer {
-                writer.drain_pending().await?;
-            }
-            uploaded_and_detach(&open_cell).await
-        })
-        .await
-        // Channel loss is returned as a connection failure.
-        .unwrap_or(Err(Errno::ECONNABORTED));
-        if let Err(err) = release_or_behind(daemon, open_cell).await {
-            return Err(err);
-        }
-        return synced;
-    }
-    let daemon_bg = Arc::clone(daemon);
-    let cleanup = daemon.cleanup_work.track();
-    let syncing = daemon.spawn(cladefs_core::caller::finish_to_end(async move {
-        let _cleanup = cleanup;
-        let held =
-            match daemon_bg.table.writer_or_hold_async(&cell_dir_key(&path), CLOSE_WAIT).await? {
-                cladefs_core::cell_table::Holding::Writer(writer) => {
-                    let open_cell = writer.cell().cloned().ok_or(Errno::EBUSY)?;
-                    let synced = match writer.drain_pending().await {
-                        Ok(()) => {
-                            drop(writer);
-                            uploaded_and_detach(&open_cell).await
-                        }
-                        Err(err) => {
-                            drop(writer);
-                            Err(err)
-                        }
-                    };
-                    if let Err(err) = release_or_behind(&daemon_bg, open_cell).await {
-                        return Err(err);
-                    }
-                    return synced;
-                }
-                cladefs_core::cell_table::Holding::Held(hold) => {
-                    close_kept_for_caller(&daemon_bg, hold).await?
-                }
-            };
-        if let Some(open_cell) = held.instance() {
-            let here = Here::of(&daemon_bg, open_cell, Some(held));
-            let synced = uploaded(here.held()).await;
-            let closed = here.close().await;
-            return synced.and(closed);
-        }
-        held.wait_closed_async(CLOSE_WAIT).await?;
-        let here = Here::open(&daemon_bg, &path, held).await?;
-        let synced = uploaded(here.held()).await;
-        let closed = here.close().await;
-        synced.and(closed)
-    }));
-    match cladefs_core::caller::until_gone(syncing).await {
-        Some(Ok(synced)) => synced,
-        Some(Err(err)) => {
-            log::error!("cladefsd: syncing a cell: {err}");
-            Err(Errno::EIO)
-        }
-        None => Err(Errno::ECONNABORTED),
-    }
+/// Waits until every commit of the cell at `path` on `daemon` so far is in the daemon's bucket, the
+/// cell let go meanwhile. Its Peer WAL stays attached: detaching it under a live writer would end
+/// fast replication, and could drop commits its peer took since (review #1540 #6487).
+pub(crate) async fn sync(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), CellError> {
+    let open_cell = open_to_work(daemon, &path).await?;
+    let live = Arc::clone(open_cell.live());
+    let local = live.make_local().await;
+    release(open_cell).await;
+    let uploaded = cladefs_core::caller::until_gone(live.uploaded(local?)).await;
+    // Channel loss is returned as a connection failure.
+    Ok(uploaded.ok_or(Errno::ECONNABORTED)??)
 }
 
 /// Opens an orphaned Peer WAL cell in a scratch directory strictly guarded by `still`
@@ -125,101 +53,93 @@ pub(crate) async fn open_orphan_peer_wal(
     still: bucket_cell::head::Still,
     holder: u64,
 ) -> Result<OpenCell, CellError> {
-    let keeping = keeping_for(daemon, scratch)?;
     let keeping = local_cell::upload::Options {
         token,
         fsync: bucket_cell::layout::Fsync::Ordered,
         still,
         holder: Some(holder),
-        ..keeping
+        ..keeping_for(daemon)?
     };
-    let opening =
-        Opening::keeping_on(daemon.host.clone(), keeping, cladefs_core::ArenaChoice::BypassCache)
-            .guest(false);
-    OpenCell::create_kind_with(scratch, 1 << 30, (CellOf::Taken(cell), kind), opening)
+    here(daemon, keeping)
+        .create_kind(scratch, 1 << 30, CellOf::Taken(cell), kind)
         .await
         .map_err(|err| error_of(format_args!("orphan-draining peer WAL cell {cell}"), err))
 }
 
-/// Pin the live writer for one read-only round. Flush commits already
-/// ordered without cutting the uploader short or stopping the next commit.
-pub(crate) async fn pre_copy_hold(
-    d: &Arc<Daemon>,
-    path: &Path,
-    cell: CellId,
-    token: u64,
-    epoch: u64,
-) -> Result<impl Send + use<>, Errno> {
-    let open = open_by_connection(d, path).map(|open| Here::of(d, open, None));
-    let idle = if let Some(here) = &open {
-        let writer: &OpenCell = here.held().as_ref().borrow();
-        if writer.cell() != cell
-            || writer.is_ephemeral()
-            || writer.writer_epoch() != Some(epoch)
-            || !matches!(writer.kind(), Some(Kind::Disk | Kind::Sqlite))
-        {
-            return Err(Errno::ESTALE);
-        }
-        writer.make_local().await?;
-        None
-    } else {
-        let hold = hold_whole_cell(d, path).await?;
-        let valid = host_fs::blocking_async(|| {
-            Ok::<_, Errno>(
-                local_cell::host_cell(path).map_err(|_| Errno::EIO)? == cell
-                    && !local_cell::host_ephemeral(path).map_err(|_| Errno::EIO)?
-                    && matches!(
-                        local_cell::host_kind(path).map_err(|_| Errno::EIO)?,
-                        Some(Kind::Disk | Kind::Sqlite)
-                    ),
-            )
-        })
-        .await?;
-        if !valid {
-            return Err(Errno::ESTALE);
-        }
-        Some(hold)
-    };
-    if placement_token_on(d, path)? != token {
-        return Err(Errno::ESTALE);
-    }
-    Ok((open, idle))
+/// What a round of copying a cell's directory ahead of its move is of.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PreCopied {
+    /// A persistent cell, at its placement's token, and its writer's epoch.
+    Persistent { token: u64, epoch: u64 },
+    /// An ephemeral one.
+    Ephemeral,
 }
 
-/// Pin a live or closed ephemeral cell for one read-only pre-copy round (storage v11).
-pub(crate) async fn pre_copy_ephemeral_hold(
-    d: &Arc<Daemon>,
+impl PreCopied {
+    /// Whether a cell of `kind` is of a kind that moves so.
+    fn moves(self, kind: Option<Kind>) -> bool {
+        match self {
+            Self::Persistent { .. } => matches!(kind, Some(Kind::Disk | Kind::Sqlite)),
+            Self::Ephemeral => matches!(kind, Some(Kind::Disk | Kind::Memory | Kind::Sqlite)),
+        }
+    }
+}
+
+/// Keeps `cell`, at `path`, for one read-only round of copying its directory ahead of its move: in
+/// memory, its commits so far local, stopping neither its uploads nor its next commit, nor keeping
+/// it from anybody; or, if it isn't in memory, held. `ESTALE` if it isn't what `of` says.
+pub(crate) async fn pre_copy_hold(
+    daemon: &Arc<Daemon>,
     path: &Path,
     cell: CellId,
+    of: PreCopied,
 ) -> Result<impl Send + use<>, Errno> {
-    let open = open_by_connection(d, path).map(|open| Here::of(d, open, None));
-    let idle = if let Some(here) = &open {
-        let writer: &OpenCell = here.held().as_ref().borrow();
-        if writer.cell() != cell
-            || !writer.is_ephemeral()
-            || !matches!(writer.kind(), Some(Kind::Disk | Kind::Memory | Kind::Sqlite))
-        {
-            return Err(Errno::ESTALE);
+    let ephemeral = matches!(of, PreCopied::Ephemeral);
+    let in_memory = daemon.table.cell(&cell_dir_key(path)).filter(|live| live.is_usable());
+    let held = match &in_memory {
+        Some(live) => {
+            let epoch = match of {
+                PreCopied::Persistent { epoch, .. } => Some(epoch),
+                PreCopied::Ephemeral => None,
+            };
+            if live.cell() != cell
+                || live.is_ephemeral() != ephemeral
+                || live.writer_epoch() != epoch
+                || !of.moves(live.kind())
+            {
+                return Err(Errno::ESTALE);
+            }
+            live.make_local().await?;
+            None
         }
-        writer.make_local().await?;
-        None
-    } else {
-        let hold = hold_whole_cell(d, path).await?;
-        let valid = host_fs::blocking_async(|| {
-            Ok::<_, Errno>(
-                local_cell::host_cell(path).map_err(|_| Errno::EIO)? == cell
-                    && local_cell::host_ephemeral(path).map_err(|_| Errno::EIO)?
-                    && matches!(
-                        local_cell::host_kind(path).map_err(|_| Errno::EIO)?,
-                        Some(Kind::Disk | Kind::Memory | Kind::Sqlite)
-                    ),
-            )
-        })
-        .await?;
-        if !valid {
-            return Err(Errno::ESTALE);
+        None => {
+            let held = hold_cell_alone(daemon, path).await?;
+            check_whole(daemon, path).await.map_err(|err| {
+                log::error!("cladefsd: {}: {err}", path.display());
+                err.errno
+            })?;
+            let described = host_fs::blocking_async(|| {
+                let says = (
+                    local_cell::host_cell(path)?,
+                    local_cell::host_ephemeral(path)?,
+                    local_cell::host_kind(path)?,
+                );
+                Ok::<_, anyhow::Error>(says)
+            });
+            let (found, is_ephemeral, kind) = described.await.map_err(|err| {
+                log::warn!("cladefsd: reading what {} is: {err:#}", path.display());
+                Errno::EIO
+            })?;
+            if found != cell || is_ephemeral != ephemeral || !of.moves(kind) {
+                return Err(Errno::ESTALE);
+            }
+            Some(held)
         }
-        Some(hold)
     };
-    Ok((open, idle))
+    if let PreCopied::Persistent { token, .. } = of
+        && placement_token_on(daemon, path)? != token
+    {
+        return Err(Errno::ESTALE);
+    }
+    Ok((in_memory, held))
 }

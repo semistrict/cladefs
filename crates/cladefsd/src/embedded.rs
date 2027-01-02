@@ -17,8 +17,7 @@
 //! It is its cell's writer in the daemon's cell table ([`CellWriter`]), as a VM process's
 //! connection is, so the control API syncs, stats, forks and resizes it as any cell a writer has
 //! open, and no VM process opens it meanwhile (`EBUSY`). Its device holds it: once the device
-//! goes, the last of it, the cell closes, awaited on the daemon's runtime, and its hold of the
-//! cell's path goes after, as a connection's do (`server::Connection`'s drop).
+//! goes, the last of it, it lets the cell go, as a connection does (`server::Connection`'s drop).
 //!
 //! It is work a drain waits for, as a connection is (`drain`): its holder lets it go, closing its
 //! database, for the daemon to drain; and a daemon draining opens none (`EBUSY`).
@@ -29,10 +28,10 @@
 //! `EBUSY` for a writer whose VM process the daemon has yet to see gone (board 17483).
 //!
 //! Its ordered commits are made local in the background by [`crate::server::flush_behind`], as a
-//! connection's are, and stopped before its cell closes on drop.
+//! connection's are, and stopped before it lets its cell go.
 
 use crate::Daemon;
-use crate::cells::{self, CellWriter, Hold};
+use crate::cells::{self, CellWriter};
 /// What a cell holds, which an embedded cell's making names.
 pub use bucket_cell::cell::Kind;
 use cladefs_core::cell_table::Writer;
@@ -293,8 +292,6 @@ pub struct EmbeddedCell {
     open_cell: OnceLock<Arc<OpenCell>>,
     /// Its background flusher (`flush_behind`), stopped and awaited before releasing `open_cell`.
     behind: Mutex<Option<(tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<()>)>>,
-    /// Its hold of its cell's path, once it has one: let go after its cell closes.
-    hold: Mutex<Option<Hold>>,
     /// Whether it is going, its cell to be let go to the next that asks: from its drop on.
     going: AtomicBool,
     /// cladefs: the process it is served to, if it is ([`EmbeddedCell::serve_to`]): going too
@@ -304,7 +301,7 @@ pub struct EmbeddedCell {
     /// (`EBUSY`): a FUSE disk file's (`Daemon::open_embedded_image`), whose image a resize would
     /// leave behind.
     capacity_held: bool,
-    /// It, as work the daemon's drain waits for, until its cell is closed (`drain::Work`).
+    /// It, as work the daemon's drain waits for, until it let its cell go (`drain::Work`).
     doing: Option<crate::drain::Doing>,
 }
 
@@ -419,14 +416,13 @@ impl CellWriter for EmbeddedCell {
 }
 
 impl Drop for EmbeddedCell {
-    /// Its cell let go, closed if this was its last holder, in a task of its own on the daemon's
-    /// runtime, then its hold of the cell's path, which those waiting to open it may then: as a
-    /// connection's drop does, whatever drops it last closing no cell in its drop, which blocks.
+    /// Its view of its cell let go, and its hold of the cell with it, which those waiting to open it
+    /// may then, in a task of its own on the daemon's runtime: as a connection's drop does, whatever
+    /// drops it last waiting for nothing in its drop, which blocks.
     fn drop(&mut self) {
         self.going.store(true, Ordering::Release);
         let behind = self.behind.get_mut().unwrap_or_else(PoisonError::into_inner).take();
         let open_cell = self.open_cell.take();
-        let hold = self.hold.get_mut().unwrap_or_else(PoisonError::into_inner).take();
         let doing = self.doing.take();
         drop(self.daemon.spawn(async move {
             if let Some((stop, task)) = behind {
@@ -434,12 +430,9 @@ impl Drop for EmbeddedCell {
                 // Joining on shutdown. The task may already be cancelled.
                 let _ = task.await;
             }
-            // Its cell, opened under its hold, says as it closes, which the table waits for
-            // (`cell_table::SaysClosed`, board 14748).
             if let Some(open_cell) = open_cell {
                 cladefs_core::open_cell::release(open_cell).await;
             }
-            drop(hold);
             drop(doing);
         }));
     }
@@ -464,7 +457,7 @@ impl Daemon {
             cells::making_managed_cell(&daemon, &disk, (tenant, None), async |path, id| {
                 let new = cells::New { capacity, kind, of: CellOf::Minted(id), ephemeral: false };
                 let arena = arena_of(&daemon, tenant)?;
-                embed(&daemon, &path, Some(new), arena, false).await
+                embed(&daemon, &path, (Some(new), arena), false, true).await
             })
             .await
         })
@@ -480,7 +473,8 @@ impl Daemon {
             let _fd_guard = admit_embedded_fds(&daemon)?;
             daemon.disk_pool().ok_or(Errno::EINVAL)?;
             let path = cells::managed_cell_dir(&daemon, cell).await?;
-            let embedded = embed_adopting(&daemon, &path, cell.tenant, false, true).await?;
+            let embedded =
+                embed(&daemon, &path, (None, arena_of(&daemon, cell.tenant)?), false, true).await?;
             embedded.open_cell().goes_on_without_lost();
             Ok(embedded)
         })
@@ -506,7 +500,8 @@ impl Daemon {
             let _fd_guard = admit_embedded_fds(&daemon)?;
             daemon.disk_pool().ok_or(Errno::EINVAL)?;
             let path = cells::managed_cell_dir(&daemon, cell).await?;
-            embed_adopting(&daemon, &path, cell.tenant, true, around_cache).await
+            let arena = arena_of(&daemon, cell.tenant)?;
+            embed(&daemon, &path, (None, arena), true, around_cache).await
         })
         .await
     }
@@ -530,41 +525,12 @@ impl Daemon {
                 let to = (path.as_path(), Some(tenant), Some(id));
                 cells::fork_version(&daemon, forked, capacity, to).await?;
                 let arena = arena_of(&daemon, tenant)?;
-                embed(&daemon, &path, None, arena, false).await
+                embed(&daemon, &path, (None, arena), false, true).await
             })
             .await
         })
         .await
     }
-}
-
-/// Returns the shared arena for `tenant` if one exists on `daemon` (the default tenant's arena or
-/// a registered tenant arena), or `None` when `tenant` gets a per-cell private arena.
-pub(crate) fn shared_arena_of(
-    daemon: &Arc<Daemon>,
-    tenant: u64,
-) -> Result<Option<Arc<Arena>>, Errno> {
-    if tenant == cladefs_core::host_cell::DEFAULT_TENANT {
-        return Ok(Some(crate::server::default_tenant_on(daemon)?.memory_arena().clone()));
-    }
-    Ok(crate::memory::tenant_on(daemon, tenant).map(|tenant| tenant.memory_arena().clone()))
-}
-
-/// Returns `(arena, shared_arena)` for `tenant`: `arena` is the arena to attach to an `OpenCell`,
-/// and `shared_arena` is `Some(arena)` when that arena is shared across cells of `tenant` or
-/// `None` when it is a freshly created private arena (board 16873).
-pub(crate) fn arena_pair_of(
-    daemon: &Arc<Daemon>,
-    tenant: u64,
-) -> Result<(Arc<Arena>, Option<Arc<Arena>>), Errno> {
-    if let Some(shared) = shared_arena_of(daemon, tenant)? {
-        return Ok((Arc::clone(&shared), Some(shared)));
-    }
-    let private = Arena::new_on(&daemon.host).map_err(|err| {
-        log::error!("cladefsd: an embedded cell's arena, tenant {tenant}'s: {err}");
-        Errno::EIO
-    })?;
-    Ok((private, None))
 }
 
 /// The arena an embedded cell of `tenant` keeps its pages in, as a VM process of `tenant`'s would
@@ -574,7 +540,16 @@ pub(crate) fn arena_pair_of(
 /// memory every VM process of the daemon's own socket maps, and a tenant's cell's pages there
 /// were theirs to read (board 14449).
 fn arena_of(daemon: &Arc<Daemon>, tenant: u64) -> Result<Arc<Arena>, Errno> {
-    arena_pair_of(daemon, tenant).map(|(arena, _)| arena)
+    if tenant == cladefs_core::host_cell::DEFAULT_TENANT {
+        return Ok(crate::server::default_tenant_on(daemon)?.memory_arena().clone());
+    }
+    if let Some(tenant) = crate::memory::tenant_on(daemon, tenant) {
+        return Ok(tenant.memory_arena().clone());
+    }
+    Arena::new_on(&daemon.host).map_err(|err| {
+        log::error!("cladefsd: an embedded cell's arena, tenant {tenant}'s: {err}");
+        Errno::EIO
+    })
 }
 
 /// cladefs: the existing cell at `path`, its pages in `arena`, open in this process: a VM's memory
@@ -587,21 +562,20 @@ pub(crate) async fn embed_at(
     arena: Arc<Arena>,
 ) -> Result<Arc<EmbeddedCell>, Errno> {
     let _fd_guard = admit_embedded_fds(daemon)?;
-    embed(daemon, path, None, arena, false).await
+    embed(daemon, path, (None, arena), false, true).await
 }
 
 /// The cell at `path` on `daemon`, made as `new` says if given, its pages in `arena`, open in this
-/// process: held to write, as a connection's opening holds it (`server::Connection::open`),
-/// opened, and the hold given it, or let go of, with the cell closed, if anything fails. Its
-/// resizes are refused from the start if `capacity_held`.
-/// Read around the extent cache, by its device ([`EmbeddedCell::device`]), as a process embedding the
-/// daemon reads it (board 16958).
+/// process: held to write and opened, as a connection's opening does it
+/// (`server::Connection::open`). Its resizes are refused from the start if `capacity_held`. Read
+/// around the extent cache if `around_cache`, by its device ([`EmbeddedCell::device`]), as a process
+/// embedding the daemon reads it (`Opening::reading_around_cache`, board 16958).
 async fn embed(
     daemon: &Arc<Daemon>,
     path: &std::path::Path,
-    new: Option<cells::New>,
-    arena: Arc<Arena>,
+    (new, arena): (Option<cells::New>, Arc<Arena>),
     capacity_held: bool,
+    around_cache: bool,
 ) -> Result<Arc<EmbeddedCell>, Errno> {
     // cladefs: none while the daemon drains, as no connection is taken then (board 13909).
     let doing = daemon.embedded_work.begin(daemon).ok_or(Errno::EBUSY)?;
@@ -609,93 +583,22 @@ async fn embed(
         daemon: Arc::clone(daemon),
         open_cell: OnceLock::new(),
         behind: Mutex::new(None),
-        hold: Mutex::new(None),
         going: AtomicBool::new(false),
         served_to: OnceLock::new(),
         capacity_held,
         doing: Some(doing),
     });
     let writer: std::sync::Weak<dyn CellWriter> = Arc::downgrade(&embedded) as _;
-    let hold = cells::hold_to_write(daemon, &cells::cell_dir_key(path), writer).await?;
-    embed_into(daemon, path, new, arena, embedded, hold, true).await
-}
-
-/// Like [`embed`] for an existing managed cell of `tenant`, adopting a freshly taken parked
-/// [`cells::Kept`] `OpenCell` in-place when its arena matches so `take -> FUSE lookup -> FUSE open`
-/// incurs zero extra R2 round trips (board 16873).
-async fn embed_adopting(
-    daemon: &Arc<Daemon>,
-    path: &std::path::Path,
-    tenant: u64,
-    capacity_held: bool,
-    around_cache: bool,
-) -> Result<Arc<EmbeddedCell>, Errno> {
-    let doing = daemon.embedded_work.begin(daemon).ok_or(Errno::EBUSY)?;
-    let shared_arena = shared_arena_of(daemon, tenant)?;
-    let embedded = Arc::new(EmbeddedCell {
-        daemon: Arc::clone(daemon),
-        open_cell: OnceLock::new(),
-        behind: Mutex::new(None),
-        hold: Mutex::new(None),
-        going: AtomicBool::new(false),
-        served_to: OnceLock::new(),
-        capacity_held,
-        doing: Some(doing),
-    });
-    let writer: std::sync::Weak<dyn CellWriter> = Arc::downgrade(&embedded) as _;
-    let (hold, kept) =
-        cells::hold_to_write_taking_kept(daemon, &cells::cell_dir_key(path), writer).await?;
-    if let Some(kept) = kept {
-        match kept.try_adopt(tenant, shared_arena.as_ref()) {
-            Ok(open_cell) => {
-                return embed_with_open_cell(daemon, embedded, hold, open_cell).await;
-            }
-            Err(kept) => cells::close_kept(daemon, Some(kept)).await,
-        }
-    }
-    let arena = match shared_arena {
-        Some(shared) => shared,
-        None => Arena::new_on(&daemon.host).map_err(|err| {
-            log::error!("cladefsd: an embedded cell's arena, tenant {tenant}'s: {err}");
-            Errno::EIO
-        })?,
-    };
-    embed_into(daemon, path, None, arena, embedded, hold, around_cache).await
-}
-
-/// Opens the cell at `path` into `embedded`, read around the extent cache if `around_cache`
-/// (`Opening::reading_around_cache`, board 16958).
-async fn embed_into(
-    daemon: &Arc<Daemon>,
-    path: &std::path::Path,
-    new: Option<cells::New>,
-    arena: Arc<Arena>,
-    embedded: Arc<EmbeddedCell>,
-    hold: Hold,
-    around_cache: bool,
-) -> Result<Arc<EmbeddedCell>, Errno> {
-    // Closed before its hold lets its path go, if it fails here.
+    let hold = Arc::new(cells::hold_to_write(daemon, &cells::cell_dir_key(path), writer).await?);
     let opening = match around_cache {
-        true => cells::open_cell_around_cache_at(daemon, path, new, &arena),
-        false => cells::open_cell_at(daemon, path, new, &arena),
+        true => cells::open_cell_around_cache_at(daemon, path, &hold, new, &arena),
+        false => cells::open_cell_at(daemon, path, &hold, new, &arena),
     };
-    let open_cell = Arc::new(opening.await?);
-    embed_with_open_cell(daemon, embedded, hold, open_cell).await
-}
-
-async fn embed_with_open_cell(
-    daemon: &Arc<Daemon>,
-    embedded: Arc<EmbeddedCell>,
-    hold: Hold,
-    open_cell: Arc<OpenCell>,
-) -> Result<Arc<EmbeddedCell>, Errno> {
-    if let Err(err) = open_cell.access().may_write().and_then(|()| hold.open(&open_cell)) {
+    let open_cell = opening.await?;
+    if let Err(err) = open_cell.access().may_write() {
         cladefs_core::open_cell::release(open_cell).await;
         return Err(err);
     }
-    // cladefs: should a writer wait for it, its uploader stops at once rather than upload what it
-    // holds first, as a connection's does (TASK-216).
-    hold.when_wanted(open_cell.hurry_close());
     open_cell.answers_for_commits();
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let task = daemon.spawn(crate::server::flush_behind(
@@ -705,9 +608,5 @@ async fn embed_with_open_cell(
     ));
     *embedded.behind.lock().unwrap_or_else(PoisonError::into_inner) = Some((stop, task));
     assert!(embedded.open_cell.set(open_cell).is_ok(), "an embedded cell opened twice");
-    // Wake any `ForkCell` waiters sleeping on `Entry::Daemon` now that `embedded.open_cell` is
-    // installed and ready to serve them (review 550 #3559).
-    hold.wake_waiters();
-    *embedded.hold.lock().unwrap_or_else(PoisonError::into_inner) = Some(hold);
     Ok(embedded)
 }

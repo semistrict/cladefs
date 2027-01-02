@@ -426,6 +426,14 @@ pub(crate) fn bucket_error_errno(err: &bucket_cell::Error) -> Option<crate::Errn
     }
 }
 
+/// The error of an uploader's `failure`, its errno the one [`errno`] says, if any.
+pub fn failed(failure: Failure) -> crate::Error {
+    match errno(&failure) {
+        Some(errno) => crate::Error::new(anyhow::Error::from(failure).context(errno)),
+        None => crate::Error::from(failure),
+    }
+}
+
 pub fn errno(failure: &Failure) -> Option<crate::Errno> {
     use crate::Errno;
     match failure {

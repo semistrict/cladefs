@@ -736,16 +736,6 @@ pub(super) async fn made_cell(
     kind: CellKind,
     level: FsyncLevel,
 ) -> u64 {
-    made_uploading_every(mgr, kind, level, None).await
-}
-
-/// [`made_cell`], whose commits wait up to `interval` before they are uploaded, if it is said.
-async fn made_uploading_every(
-    mgr: &madsim::runtime::NodeHandle,
-    kind: CellKind,
-    level: FsyncLevel,
-    interval: Option<Duration>,
-) -> u64 {
     mgr.spawn(async move {
         let mut client = connect(1).await;
         let made = client
@@ -754,7 +744,6 @@ async fn made_uploading_every(
                 capacity: if kind == CellKind::Sqlite { sqlite::CAPACITY } else { 64 << 20 },
                 kind: kind as i32,
                 fsync: level as i32,
-                upload_interval_ms: interval.map(|every| every.as_millis() as u64),
                 ..Default::default()
             })
             .await
@@ -823,6 +812,8 @@ async fn a_force_dropped_tail_cannot_be_migrated_back_into_service() {
     .await
     .unwrap();
     let cell = made_cell(&mgr, CellKind::Disk, FsyncLevel::Wal).await;
+    // Its tail, which its source goes on uploading once its guest went, is its backup peer's still.
+    gate.hold_writes(Some(holds_data));
     let (_, barrier) = paused_writer(&nodes[0], cell, cladefs::Commit::Ordered).await;
     let id = CellId { tenant: 0, id: cell };
     let before = head::read(&*bucket, id).await.unwrap();
@@ -918,7 +909,7 @@ async fn handover_requires_the_quiesced_writer_even_after_upload() {
 }
 
 /// Whether the object at `key` holds a cell's data.
-fn holds_data(key: &str) -> bool {
+pub(super) fn holds_data(key: &str) -> bool {
     use bucket_cell::layout::Kind;
     let kind = bucket_cell::layout::kind(key);
     matches!(kind, Kind::Segment { .. } | Kind::Extent { .. } | Kind::Checkpoint { .. })
@@ -1146,6 +1137,10 @@ async fn a_host_drains_once_its_vms_have_moved() {
         for (kind, secret) in [(CellKind::Disk, 100 + n), (CellKind::Sqlite, 110 + n)] {
             let level = if n == 1 { FsyncLevel::Wal } else { FsyncLevel::Ordered };
             let cell = made_cell(&mgr, kind, level).await;
+            if n == 1 {
+                // Its backup peer has what the bucket lacks until it moved.
+                gate.hold_writes(Some(holds_data));
+            }
             let barrier = if kind == CellKind::Disk {
                 let (seq, barrier) = paused_writer(&nodes[0], cell, cladefs::Commit::Ordered).await;
                 disks.push((cell, seq));
@@ -1196,6 +1191,7 @@ async fn a_host_drains_once_its_vms_have_moved() {
             let disk = CellId { tenant: 0, id: disks[0].0 };
             let head = head::get(&*bucket, disk).await.unwrap().unwrap();
             assert!(head.wal_peer.is_some(), "the test must hand over an attached source Peer WAL");
+            gate.hold_writes(None);
             // Lose the destination right after its moves landed, and their
             // answers. From then on it may only use its own disk.
             arm(&nodes[1], Some(TargetFault::AfterAccept)).await;
@@ -2510,15 +2506,12 @@ async fn a_cell_taken_at_its_plans_token_is_not_said_to_have_moved() {
         })
     };
 
-    // Its last commit stays the source's alone until the target takes the cell: its upload's interval
-    // is an hour, and no BUGGIFY site closes its segment, or ends that interval, before then.
-    bucket_cell::buggify::disable();
-    let hour = Some(Duration::from_secs(3600));
-    let cell = made_uploading_every(&mgr, CellKind::Disk, level, hour).await;
+    // Its last commit stays the source's alone until the target takes the cell.
+    let cell = made_cell(&mgr, CellKind::Disk, level).await;
+    gate.hold_writes(Some(holds_data));
     let (sequence, barrier) = paused_writer(&nodes[0], cell, cladefs::Commit::Ordered).await;
     let plan = placing(0x62, cell, (10, 12), &barrier);
     let offered = offering(&mgr, &plan, 1).await;
-    bucket_cell::buggify::enable(madsim::runtime::Handle::current().seed());
     let taking = CreateCellRequest {
         tenant: 0,
         cell,
@@ -2529,6 +2522,7 @@ async fn a_cell_taken_at_its_plans_token_is_not_said_to_have_moved() {
         ..Default::default()
     };
     mgr.spawn(async move { connect(2).await.create_cell(taking).await }).await.unwrap().unwrap();
+    gate.hold_writes(None);
     for opened in [false, true] {
         if opened {
             let last = read_on_target(cell, sequence).await.unwrap();

@@ -4256,8 +4256,8 @@ type StatCellResponse struct {
 	Inherited uint64 `protobuf:"varint,8,opt,name=inherited,proto3" json:"inherited,omitempty"`
 	// The commit number of its latest commit.
 	Committed uint64 `protobuf:"varint,9,opt,name=committed,proto3" json:"committed,omitempty"`
-	// Whether its commits upload to the daemon's bucket now: while a VM process has it open, as
-	// writer. If not, the fields below are zero (TASK-50.5).
+	// Whether its commits upload to the daemon's bucket now: while it is in the daemon's memory,
+	// unless it is an ephemeral one. If not, the fields below are zero (TASK-50.5).
 	Uploading bool `protobuf:"varint,10,opt,name=uploading,proto3" json:"uploading,omitempty"`
 	// The fencing token of its writer's taking of its branch's head: this host's placement's.
 	TakenToken uint64 `protobuf:"varint,11,opt,name=taken_token,json=takenToken,proto3" json:"taken_token,omitempty"`

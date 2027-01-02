@@ -419,21 +419,11 @@ pub(super) async fn run_connection(
         // whose next opener has it as of its last commit.
         let _ = behind.await;
     }
-    // cladefs: and in the bucket, as the daemon drains, the open segment's commits too, which a
-    // cell closed leaves for the next to open it to upload (TASK-141.4).
-    if crate::drain::draining(&daemon)
-        && let (Some(_), Some(open_cell)) = (connection.hold(), connection.cell())
-        // An ephemeral cell keeps nothing in the bucket: no uploader, nothing to upload.
-        && !open_cell.is_ephemeral()
-        && let Err(errno) = cells::uploaded(open_cell).await
-    {
-        log::error!("cladefsd: uploading a cell's last commits as the daemon drains: {errno}");
-    }
     finish_connection(connection).await;
-    // Its cell goes, with its window and open extents, before another connection may open it:
-    // once nothing holds the connection any more, as a request's job, its receiving task, or the
-    // control API's work through it may still, whose last to let go closes its cell and then
-    // lets its path go (TASK-54, TASK-79.34).
+    // Its view of its cell goes, with its window and open extents, before another connection may
+    // open it: once nothing holds the connection any more, as a request's job, its receiving task,
+    // or the control API's work through it may still, whose last to let go lets the cell go
+    // (TASK-54, TASK-79.34).
     let _ = gone_for_good.await;
     peer.forget();
 }
@@ -636,16 +626,9 @@ impl Connection {
     }
 }
 
-/// Lets the cell of `connection`, whose VM process is gone and whose requests are done, go: once
-/// what it committed is durable, if it writes it. Should its disk refuse that now, the cell's close
-/// tries again (`OpenCell::answers_for_commits`).
+/// Lets the cell of `connection`, whose VM process is gone and whose requests are done, go. What it
+/// committed stays in memory with the cell, which goes on uploading (`cells::live`).
 pub(super) async fn finish_connection(connection: Arc<Connection>) {
-    if let (Some(_), Some(open_cell)) = (connection.hold(), connection.cell()) {
-        // cladefs: its disk work off the runtime's threads (doc-24).
-        if let Err(err) = local_cell::upload::blocking(|| open_cell.flush_commits()).await {
-            log::warn!("cladefsd: making a cell's last commits durable, not yet: {err:?}");
-        }
-    }
     // cladefs: the trace of its guest's reads, if it keeps one, its requests done (TASK-702.1).
     if let Some(trace) = connection.reads.get() {
         let (file, text) = (trace.file().to_owned(), trace.text());
@@ -1040,20 +1023,19 @@ pub(super) fn serve_future(
 }
 
 impl Drop for Connection {
-    /// Its cell goes, then its window, as they did before (TASK-79.34), and only then its hold of
-    /// its cell's path, which those waiting to open it may then (TASK-54): all it has open is
-    /// closed by then. Then what says it is gone. cladefs: in a task of its own, its cell let go
-    /// awaited, closed if this was its last (`open_cell::release`): whatever drops the connection
-    /// last, a request, its receiving or the control API, closes no cell in its drop, which blocks
-    /// (doc-24). Should the daemon's work through it, a fork's or a sync's, have the cell
-    /// still, the cell is closing (`cell_table::Open::Closing`), which the next writer waits for,
-    /// told as it closes (`cells::Closed`, board 8237).
+    /// Its view of its cell goes, then its window, as they did before (TASK-79.34), and only then its
+    /// hold of its cell, which those waiting to open it may then (TASK-54): all it has open is closed
+    /// by then, and the cell stays in memory. Then what says it is gone. cladefs: in a task of its
+    /// own, as letting a view go waits for its work (`open_cell::release`): whatever drops the
+    /// connection last, a request, its receiving or the control API, waits for nothing in its drop,
+    /// which blocks (doc-24). Should the daemon's work through it, a fork's or a sync's, have the view
+    /// still, it holds the cell until it is done with it.
     ///
     /// A lock a panic poisoned is taken all the same: what it guards is whole, each changed at
     /// once, and what it holds must go, in this order, whatever panicked.
     fn drop(&mut self) {
         // Drop any DAX-window disk (`BlockDevice` -> `OpenCellDevice` -> `Arc<OpenCell>`) before
-        // taking `self.open_cell` so `Arc::into_inner(open_cell)` sees the last strong reference.
+        // taking `self.open_cell`, whose last reference alone lets the view go.
         #[cfg(all(target_os = "macos", not(madsim)))]
         drop(self.dax_disk.get_mut().take());
         let open_cell = self.open_cell.take();
@@ -1064,19 +1046,10 @@ impl Drop for Connection {
         let phase = std::mem::replace(phase, Phase::Unopened);
         let alive = Arc::clone(&self.alive);
         let tenant = Arc::clone(&self.tenant);
-        // Its cell, opened under its hold, says as it closes, which the table waits for
-        // (`cell_table::SaysClosed`, board 14748).
-        let closing = open_cell.and_then(|open_cell| {
-            let cell = Arc::into_inner(open_cell)?;
-            cell.mark_closing();
-            Some(cell)
-        });
         let closing_ro = read_only_cell.and_then(Arc::into_inner);
         drop(self.tenant.daemon.spawn(async move {
-            if let Some(cell) = closing {
-                // Logged by the close itself, its VM process gone, and what it lost kept by its
-                // host, for what takes the cell next (`local_cell::Host::lost_commits`).
-                let _ = cell.close().await;
+            if let Some(open_cell) = open_cell {
+                cladefs_core::open_cell::release(open_cell).await;
             }
             if let Some(cell) = closing_ro {
                 cell.close().await;

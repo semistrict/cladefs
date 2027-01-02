@@ -89,7 +89,8 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
   extent_requests/backend.rs extent_requests/buffers.rs extent_requests/guest.rs
   extent_requests/interpret.rs extent_requests/mod.rs extent_requests/protocol.rs faults.rs
   halt.rs heap.rs hearing.rs host.rs host_cell.rs hydrate.rs lib.rs memory.rs open_cell.rs
-  open_cell/forks.rs open_cell/versions.rs open_cell/window.rs
+  open_cell/commits.rs open_cell/forks.rs open_cell/live.rs open_cell/versions.rs
+  open_cell/window.rs
   open_cell/opening.rs open_cell/tests.rs pages.rs protocol.rs read_only.rs request.rs
   shuttle_testing.rs signals.rs slabs.rs slabs/arena.rs slabs/object.rs slabs/quarantine.rs
   slabs/relief.rs slabs/shuttle_tests.rs slabs/sync.rs stacks.rs stats.rs sync.rs
@@ -191,10 +192,10 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim/post_copy.rs untouched_
   post_copy.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/post_copy.rs a_host_drains_once_its_vms_have_moved
   migration/handover.rs migration/handover/pre_copy.rs
-madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs a_booting_daemon_sweeps_what_hand_overs_left
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim/post_copy.rs staged_cells_wait_for_their_offer_and_no_longer
   copies.rs
-madsim //crates/cladefs:madsim_test cladefs/tests/madsim/unopened.rs a_boot_takes_no_cell_back
-  unattended.rs
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim/unopened.rs a_disk_back_within_a_drain_holds_it_up_no_longer
+  cells/live.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/wal.rs peer_wal_steady_state_commits_without_bucket_writes
   peer_wal.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/host_lease.rs online_sweep_skips_live_open_cell_and_ancestor_then_completes_on_clean_close
@@ -228,7 +229,8 @@ hostile //crates/cladefsd:cladefsd_test cladefsd/src/governor/cgroup.rs the_comm
 hostile //crates/cladefsd:cladefsd_test cladefsd/src/governor/swap.rs only_zram_passes_for_zram
   governor/swap.rs
 transient //crates/cladefsd:cladefsd_test cladefsd/src/tests/transient.rs cells_upload_again_once_their_bucket_is_reached_again
-  boot.rs control/cells.rs control/disks_stats.rs control/exports.rs control/migration.rs
+  boot.rs boot_dir.rs control/cells.rs control/disks_stats.rs control/exports.rs
+  control/migration.rs
   control/mod.rs control/status.rs control/tenants_kms.rs control/transport.rs
   daemon.rs disk.rs disk_image.rs disks.rs doctor.rs embedded.rs
   events.rs external.rs fuse.rs fuse/kernel.rs gates.rs governor.rs grants.rs grpc.rs guest.rs held.rs

@@ -126,7 +126,7 @@ impl VersionReader {
         hold: local_cell::upload::VersionHold,
     ) -> Result<Self, Error> {
         let kind = head.kind.ok_or(Errno::ENOENT)?;
-        let runtime = crate::bucket::runtime_on(&host).map_err(failure_err)?;
+        let runtime = crate::bucket::runtime_on(&host).map_err(crate::bucket::failed)?;
         let pin_status = hold.pin_status().cloned();
         let (source, ring) = local_cell::upload::VersionSource::recover(
             bucket.clone(),
@@ -137,7 +137,7 @@ impl VersionReader {
             hold,
         )
         .await
-        .map_err(failure_err)?;
+        .map_err(crate::bucket::failed)?;
         if let Some(decoded) = bucket.decoded() {
             decoded.track_version(source.state());
         }
@@ -149,8 +149,8 @@ impl VersionReader {
         if ring.is_revoked() || crate::bucket::is_forgotten_on(&host, cell) {
             return Err(Errno::EACCES.into());
         }
-        let fetcher =
-            crate::bucket::HostFetcher::new_on(&host, bucket, cache).map_err(failure_err)?;
+        let fetcher = crate::bucket::HostFetcher::new_on(&host, bucket, cache)
+            .map_err(crate::bucket::failed)?;
         let public = match crate::host_cell::version_made_of_on(&host, cell, version) {
             Some(path) => crate::cell_dir::public_cells_if_there(&path).await?,
             None => Default::default(),
@@ -765,12 +765,5 @@ impl ReadOnlyCell {
                 self.snapshot.extent_len(extent).map(|len| format!("{len:#x} bytes, sealed"));
             format!("in the snapshot: {stored:?}")
         })
-    }
-}
-
-fn failure_err(failure: local_cell::upload::Failure) -> Error {
-    match crate::bucket::errno(&failure) {
-        Some(errno) => Error::new(anyhow::Error::from(failure).context(errno)),
-        None => Error::from(failure),
     }
 }

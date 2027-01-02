@@ -524,6 +524,10 @@ impl Control {
             while let Some(existing) =
                 cells::find_managed_cell(&self.daemon, target_id).await.map_err(status)?
             {
+                // In memory, it is no making's leftover.
+                if self.daemon.table.cell(&cells::cell_dir_key(&existing)).is_some() {
+                    return Err(status(Errno::EEXIST));
+                }
                 // Serialize unmade classification and cleanup with concurrent `DropCell` /
                 // `DeleteCell` on `existing`, and only remove explicitly marked unmade creations
                 // (never `store.deleted` or an empty unmarked directory left by a failed final
@@ -552,26 +556,6 @@ impl Control {
             let disk = pool.pick_disk().map_err(status)?;
             let daemon = &self.daemon;
             let made = cells::make_in_new_dir(daemon, &disk, target_id, async |path: PathBuf| {
-                // For `Kind::Disk`, the taken `OpenCell` stays parked in `daemon.table` (`Kept`) for
-                // zero-RTT `FUSE_LOOKUP` and `FUSE_OPEN` adoption (board 16873).
-                #[cfg(not(madsim))]
-                if kind == Kind::Disk {
-                    let hold = cells::hold(daemon, &path).await?;
-                    let (arena, shared_arena) = crate::embedded::arena_pair_of(daemon, tenant)?;
-                    return cells::take_disk_cell_open(
-                        daemon,
-                        &hold,
-                        &path,
-                        capacity,
-                        target_id,
-                        (token, upload_interval),
-                        fsync,
-                        force_drop_wal,
-                        arena,
-                        shared_arena,
-                    )
-                    .await;
-                }
                 cells::create_with_wal(
                     daemon,
                     path,
@@ -1176,7 +1160,8 @@ mod tests {
         let making = (None, Kind::Memory, None, true);
         let cell = cells::create(daemon, path.clone(), 16 << 20, new, making).await.unwrap();
 
-        // Its last flush panics, and its close finds the commits gone.
+        // Its last flush panics, and its close, for whoever needs it gone from memory, finds the
+        // commits gone.
         let arena = crate::server::default_tenant().unwrap().memory_arena().clone();
         let embedded = crate::embedded::embed_at(daemon, &path, arena).await.unwrap();
         fail::cfg("cell::flushing", "panic").unwrap();
@@ -1185,14 +1170,11 @@ mod tests {
         open_cell.write(extent, 0, &[VolatileSlice::from(&[7; 4096][..])]).await.unwrap();
         open_cell.commit_ordered(None).await.unwrap();
         drop(embedded);
-        let lost = || host_fs::may_block(|| daemon.host.local().lost_commits(&path));
-        let closed = tokio::time::timeout(Duration::from_secs(60), async {
-            while lost().is_none() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        });
-        closed.await.expect("the close lost no commit");
+        let closed = cells::hold_cell_alone(daemon, &path).await.map(drop);
+        assert_eq!(closed, Err(Errno::EIO), "the close lost no commit");
         fail::remove("cell::flushing");
+        let lost = || host_fs::may_block(|| daemon.host.local().lost_commits(&path));
+        assert!(lost().is_some(), "its host doesn't know of the commits lost");
 
         #[cfg(target_os = "linux")]
         {
@@ -1224,6 +1206,7 @@ mod tests {
         #[cfg(not(target_os = "linux"))]
         tokio::task::spawn_blocking(move || serving.abort_and_join()).await.unwrap();
         assert!(lost().is_some(), "no VM went on without them");
+        drop(cells::hold_cell_alone(daemon, &path).await.unwrap());
         let copied = cells::check_whole(daemon, &path).await;
         assert_eq!(copied.map_err(|err| err.errno), Err(Errno::EIO));
     }

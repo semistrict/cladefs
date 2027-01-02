@@ -541,6 +541,9 @@ A bucket-backed cell has **one writer at a time**, enforced by conditional write
 - `PlaceCell` never takes a copy back to an earlier placement: with a token lower than the one this host has the cell by, it fails with `ESTALE` and changes nothing.
   A copy that no call gave a token is at the daemon's own `[daemon].token`.
   Only a new fork may start lower: `ForkCell.token` is its first placement.
+- `PlaceCell` of a cell that is [still in its daemon's memory](#choosing-what-a-guest-flush-waits-for) keeps it as it is, with the commits that the bucket lacks.
+  The daemon puts the new token into the cell's head, and goes on uploading.
+  If another host took the cell meanwhile, what only this one had of it is gone, and the cell goes on from the bucket.
 - `StatCell` reports `placement_token` (this host's placement token for the cell, whether open or closed) and `taken_token` (the token currently held by an active uploader).
 
 ### Formatting a bucket

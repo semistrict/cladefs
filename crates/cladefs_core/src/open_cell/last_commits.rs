@@ -10,9 +10,7 @@
 //! directory, so that no trouble of the disk's that passes loses a commit answered for, however
 //! close to the VM's going it comes. They come first, before its uploader stops and the framing of its
 //! segments with it, whose failing for good would fail the cell with its commits unmade. Meanwhile
-//! what waits for the cell is told why it can't have it
-//! ([`crate::cell_table::SaysClosed::when_stuck`]), as is a call that let it go last, whose close goes
-//! on behind it ([`super::OpenCell::close_stuck`]).
+//! a call that waits for the close is told why it can't end yet ([`super::LiveCell::close_stuck`]).
 //!
 //! It gives up only as the cell is deleted, which may be how a full disk gets room, or once the
 //! disk's error is none that passes. The commits are lost then, and the cell's host says so of its
@@ -35,8 +33,6 @@ pub const FLUSH_RETRY_MOST: Duration = Duration::from_millis(250);
 /// disk's, which they needn't hear of.
 const STUCK_AFTER: Duration = Duration::from_secs(1);
 
-type Stuck = Box<dyn Fn(Errno) + Send + Sync>;
-
 /// What of an open cell's close its last commits hold up.
 #[derive(Clone, Copy)]
 enum Step {
@@ -55,8 +51,6 @@ pub(super) struct LastCommits {
     given_up: AtomicBool,
     /// Wakes the close from its wait to try again, as it is to give up.
     woken: event_listener::Event,
-    /// What to call as the close is stuck.
-    when_stuck: OnceLock<Stuck>,
     /// Why the close was stuck first, once it was, which `said_stuck` wakes for.
     stuck: OnceLock<Errno>,
     said_stuck: event_listener::Event,
@@ -78,12 +72,6 @@ impl LastCommits {
         self.woken.notify(usize::MAX);
     }
 
-    /// Has `stuck` called, with why, as the close can't end for now.
-    pub(super) fn when_stuck(&self, stuck: Stuck) {
-        let set = self.when_stuck.set(stuck);
-        debug_assert!(set.is_ok(), "an open cell's close says it is stuck to one table");
-    }
-
     /// Returns why the close can't end for now, once it can't.
     pub(super) async fn stuck(&self) -> Errno {
         loop {
@@ -99,9 +87,6 @@ impl LastCommits {
     fn say_stuck(&self, errno: Errno) {
         self.stuck.get_or_init(|| errno);
         self.said_stuck.notify(usize::MAX);
-        if let Some(when_stuck) = self.when_stuck.get() {
-            when_stuck(errno);
-        }
     }
 
     /// Makes `local`'s last commits local, if someone was answered for them, before anything else

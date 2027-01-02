@@ -321,7 +321,7 @@ async fn forks_of_a_version_fetch_their_prediction_ahead() {
     let mut opening = Opening::here(tenant).unwrap();
     opening.keeping.cache = Some(cache.clone());
     let before = stats::stats();
-    let two = OpenCell::open_with(&second, opening).await.unwrap();
+    let two = opening.open(&second).await.unwrap();
     two.evidence().unwrap().prefetched().await;
     assert_eq!(stats::stats().since(&before).prefetches, 2);
     assert_ne!(cache.bytes(), 0);

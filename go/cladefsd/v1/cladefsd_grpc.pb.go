@@ -278,8 +278,9 @@ type CladefsdClient interface {
 	ResizeCell(ctx context.Context, in *ResizeCellRequest, opts ...grpc.CallOption) (*ResizeCellResponse, error)
 	// Places a cell at a placement whose fencing token, its boot ID, is `token`: its writer takes
 	// its branch in object storage with that token from then on, which a later placement's exceeds,
-	// so that a placement cut off takes no branch back from the one after it. ESTALE, and nothing
-	// changed, if this host has the cell by a later placement.
+	// so that a placement cut off takes no branch back from the one after it. A cell in the daemon's
+	// memory stays there as it is, with the commits its bucket lacks. ESTALE, and nothing changed, if
+	// this host has the cell by a later placement.
 	PlaceCell(ctx context.Context, in *PlaceCellRequest, opts ...grpc.CallOption) (*PlaceCellResponse, error)
 	// Makes a cell a public base, and the branches it inherited from: their pages are cached once,
 	// in memory every tenant's VM processes map read-only, and shared by every tenant's forks.
@@ -305,15 +306,15 @@ type CladefsdClient interface {
 	// Returns once every commit of a cell, as of the call, is uploaded: in the daemon's bucket,
 	// as before a clean stop.
 	SyncCell(ctx context.Context, in *SyncCellRequest, opts ...grpc.CallOption) (*SyncCellResponse, error)
-	// What a cell is, and holds. Of a cell a VM process has open, as it has it, at no cost however
-	// many extents it holds; of one none has, the daemon opens it to say, as a VM's would, taking its
-	// branch's head, and closes it again: time, and memory till then, as its extents (TASK-454).
+	// What a cell is, and holds. Of a cell in the daemon's memory, as it is there, at no cost however
+	// many extents it holds; of another, as its directory and its branch's head say, which the daemon
+	// doesn't take: time, and memory till then, as its extents (TASK-454).
 	StatCell(ctx context.Context, in *StatCellRequest, opts ...grpc.CallOption) (*StatCellResponse, error)
 	// Reports the local disk governor's charge without opening the cell, recovering its
 	// log or contacting the bucket. A directory not yet counted is inventoried once.
 	GetCellDiskUsage(ctx context.Context, in *GetCellDiskUsageRequest, opts ...grpc.CallOption) (*GetCellDiskUsageResponse, error)
-	// Lists the cells the daemon serves: those VM processes write, and those it has open for its own
-	// work, with what StatCell says of each (TASK-50.5).
+	// Lists the cells in the daemon's memory: those VM processes write, those it works on itself, and
+	// those with commits left to upload, with what StatCell says of each (TASK-50.5).
 	ListCells(ctx context.Context, in *ListCellsRequest, opts ...grpc.CallOption) (*ListCellsResponse, error)
 	// What the daemon did since it started: counters, which only grow.
 	GetCounters(ctx context.Context, in *GetCountersRequest, opts ...grpc.CallOption) (*GetCountersResponse, error)
@@ -1220,8 +1221,9 @@ type CladefsdServer interface {
 	ResizeCell(context.Context, *ResizeCellRequest) (*ResizeCellResponse, error)
 	// Places a cell at a placement whose fencing token, its boot ID, is `token`: its writer takes
 	// its branch in object storage with that token from then on, which a later placement's exceeds,
-	// so that a placement cut off takes no branch back from the one after it. ESTALE, and nothing
-	// changed, if this host has the cell by a later placement.
+	// so that a placement cut off takes no branch back from the one after it. A cell in the daemon's
+	// memory stays there as it is, with the commits its bucket lacks. ESTALE, and nothing changed, if
+	// this host has the cell by a later placement.
 	PlaceCell(context.Context, *PlaceCellRequest) (*PlaceCellResponse, error)
 	// Makes a cell a public base, and the branches it inherited from: their pages are cached once,
 	// in memory every tenant's VM processes map read-only, and shared by every tenant's forks.
@@ -1247,15 +1249,15 @@ type CladefsdServer interface {
 	// Returns once every commit of a cell, as of the call, is uploaded: in the daemon's bucket,
 	// as before a clean stop.
 	SyncCell(context.Context, *SyncCellRequest) (*SyncCellResponse, error)
-	// What a cell is, and holds. Of a cell a VM process has open, as it has it, at no cost however
-	// many extents it holds; of one none has, the daemon opens it to say, as a VM's would, taking its
-	// branch's head, and closes it again: time, and memory till then, as its extents (TASK-454).
+	// What a cell is, and holds. Of a cell in the daemon's memory, as it is there, at no cost however
+	// many extents it holds; of another, as its directory and its branch's head say, which the daemon
+	// doesn't take: time, and memory till then, as its extents (TASK-454).
 	StatCell(context.Context, *StatCellRequest) (*StatCellResponse, error)
 	// Reports the local disk governor's charge without opening the cell, recovering its
 	// log or contacting the bucket. A directory not yet counted is inventoried once.
 	GetCellDiskUsage(context.Context, *GetCellDiskUsageRequest) (*GetCellDiskUsageResponse, error)
-	// Lists the cells the daemon serves: those VM processes write, and those it has open for its own
-	// work, with what StatCell says of each (TASK-50.5).
+	// Lists the cells in the daemon's memory: those VM processes write, those it works on itself, and
+	// those with commits left to upload, with what StatCell says of each (TASK-50.5).
 	ListCells(context.Context, *ListCellsRequest) (*ListCellsResponse, error)
 	// What the daemon did since it started: counters, which only grow.
 	GetCounters(context.Context, *GetCountersRequest) (*GetCountersResponse, error)

@@ -7,7 +7,8 @@
 //!
 //! An [`OpenCell`] is an image (`crates/local_cell`) whose extents the guest writes, reads and
 //! frees by ID. Its I/O copies between the image's files and guest memory, and blocks the calling
-//! thread: a device's queue threads call it.
+//! thread: a device's queue threads call it. Each user of a cell has one of its own, of the one cell
+//! in memory ([`LiveCell`]), which stays as a guest goes and comes back.
 //!
 //! Sealed extents are cached in physical memory (`crate::cache`), keyed by extent ID, which every
 //! open cell and window in the process shares: each a table of its pages, which are read in from
@@ -53,14 +54,21 @@ use local_cell::{
 };
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 
+mod commits;
 mod forks;
 mod last_commits;
 pub use last_commits::{FLUSH_RETRY_FIRST, FLUSH_RETRY_MOST};
+mod live;
 mod versions;
 mod window;
 
+pub use commits::*;
+pub use live::LiveCell;
+#[cfg(any(test, feature = "testing"))]
+pub use live::unclosed_drops;
+use live::{Admitted, Parts};
 pub use versions::*;
 pub use window::*;
 
@@ -113,7 +121,7 @@ pub struct Whose {
 pub struct CellAccess {
     /// Who writes it.
     pub role: CellRole,
-    /// Whether its cell is public ([`OpenCell::make_public`]): a base every tenant's VM
+    /// Whether its cell is public ([`LiveCell::make_public`]): a base every tenant's VM
     /// processes fork, its pages the default arena's, which each holds. As its directory said as
     /// it opened, which fails if it can't be read: an open cell made public is so to those opened
     /// since.
@@ -170,7 +178,7 @@ impl CellAccess {
     }
 }
 
-/// cladefs: what a request changes of an open cell, which [`OpenCell::admit`] admits it to change.
+/// cladefs: what a request changes of an open cell, which [`LiveCell::admit`] admits it to change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Changing {
     /// What it holds: its extents and commits ([`CellAccess::may_write`]).
@@ -181,192 +189,6 @@ pub(super) enum Changing {
     Versions,
     /// Its cell, not what it holds: forks and publicity ([`CellAccess::may_manage`]).
     Cell,
-}
-
-/// cladefs: witness that an open cell's standing was checked by [`OpenCell::admit`] before a
-/// mutating operation runs (TASK-636, board 2702).
-#[must_use]
-pub(super) struct Admitted<'a>(&'a OpenCell);
-
-impl Admitted<'_> {
-    fn local(&self) -> &Arc<LocalCell<HostDir>> {
-        &self.0.local
-    }
-
-    fn uploader(&self) -> Option<&local_cell::upload::Uploader<HostDir>> {
-        self.0.uploader.as_ref()
-    }
-}
-
-/// An open cell: the extent store a guest's filesystem lives on. See the module docs.
-pub struct OpenCell {
-    /// cladefs: the host context this open cell runs on (board 10962).
-    pub host: Arc<crate::Host>,
-    local: Arc<LocalCell<HostDir>>,
-    /// cladefs: the bucket the open cell's description names, which its cell is kept in
-    /// (`host_cell::Opened`, TASK-165.6).
-    bucket: Arc<bucket_cell::object_bucket::ObjectBucket>,
-    /// cladefs: where it was opened: its directory, which keeps what it was forked from.
-    path: std::path::PathBuf,
-    window: WindowSlot,
-    /// cladefs: the arenas of physical memory its extents' pages are of (TASK-43).
-    arenas: Arenas,
-    /// cladefs: the open cells it was forked from, nearest first, as of the forks
-    /// ([`cell_dir::ancestry`]).
-    forked_from: Arc<Vec<(u64, std::path::PathBuf)>>,
-    /// cladefs: the uploader of the cell to object storage, which opened it, taking its
-    /// head, or holds its version: what doc-4's `COMMIT_UPLOADED` commits wait for (TASK-165.9);
-    /// none once its close took it.
-    uploader: Option<local_cell::upload::Uploader<HostDir>>,
-    /// cladefs: of an ephemeral cell's open cell, its keys held among the host's while it is open,
-    /// as an uploader holds a bucket cell's (doc-25, TASK-698.7).
-    keys: Option<bucket_cell::keys::RingHold>,
-    /// cladefs: of an open cell opened for a guest, a fork of a version, its version's read
-    /// evidence of its tenant's: what predicts its reads, fetched ahead, and its guest's boot,
-    /// measured against it, and recorded, if it records (`crate::evidence`, TASK-702.2,
-    /// TASK-702.3).
-    evidence: Option<crate::evidence::Evidence>,
-    /// cladefs: RAII membership guard for the host-wide adaptive [`crate::hydrate::HostHydrator`]
-    /// keyed by parent version [`bucket_cell::layout::Origin`] (board 15562).
-    hydration: Option<crate::hydrate::ForkGuard>,
-    /// cladefs: parent/version [`bucket_cell::layout::Origin`] for forks and read-only version
-    /// stores (even when `guest == false`), enabling explicit [`OpenCell::warm_base`] pre-warming
-    /// ahead of guest opens (board 15656).
-    forked_origin: Option<bucket_cell::layout::Origin>,
-    /// cladefs: held, shared, by writes, which open extents, and alone by a fork only once nothing
-    /// is open, which none comes between ([`OpenCell::fork_quiescent`]).
-    opening: CellRwLock<()>,
-    /// Serializes `make_version` and `drop_versions` source-path bookkeeping (`versions_made`)
-    /// without forcing `drop_versions` to hold `opening.write` across bucket RPCs (board 15845).
-    /// Always acquired before `opening`.
-    versions_ops: CellRwLock<()>,
-    /// cladefs: the turns its daemon has taken at making its commits local behind them
-    /// ([`OpenCell::flush_turned`]): how a commit's lag is told in turns, which the daemon's
-    /// load stretches, rather than in time (TASK-110).
-    flush_turns: std::sync::atomic::AtomicU64,
-    /// Monotonic counter bumped whenever `OpenCell::free` replaces a live `DaxWindow` extent
-    /// mapping with zeros (hotbed review 270 finding 1489).
-    window_freed: std::sync::atomic::AtomicU64,
-    /// cladefs: what each of its locks is locked through: set by a panic holding one, after which
-    /// it serves nothing more (`crate::halt`, TASK-153.16).
-    halt: Halt,
-    /// cladefs: how its close goes about its last commits.
-    last_commits: Arc<last_commits::LastCommits>,
-    /// cladefs: whether it was closed ([`OpenCell::close`]), which its drop then does again not.
-    closed: bool,
-    /// cladefs: the incarnation of the host it was opened on: one gone since, killed, closes
-    /// nothing, as a killed process doesn't (board 14567).
-    incarnation: node_local::Incarnation,
-    /// cladefs: what reads its extents whose data is in the bucket: of the bucket its uploader
-    /// keeps the cell in, keeping what it fetches in the host's cache, if it has one.
-    fetcher: Arc<crate::bucket::HostFetcher>,
-    /// Test hook: if set, the next [`OpenCell::make_version`] call signals `entered` and awaits
-    /// `proceed` right between sampling `self.versions()` and calling `host_cell::made_version_on`
-    /// (board 15829, review 469 #2971).
-    #[cfg(test)]
-    before_made_version: std::sync::Mutex<
-        Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>,
-    >,
-    /// Test observation flag set in [`OpenCell::drop_versions`] only after `versions_ops` is
-    /// acquired and right before calling `uploader.drop_versions` (review 515 #3296).
-    #[cfg(test)]
-    drop_reached_uploader: std::sync::atomic::AtomicBool,
-    /// Test hook: if set, [`OpenCell::drop_versions`] signals `entered` and awaits `proceed` right
-    /// after arming its cancellation-safe cleanup guard and before awaiting `uploader.drop_versions`
-    /// (review 518 #3310).
-    #[cfg(test)]
-    before_drop_uploader: std::sync::Mutex<
-        Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>,
-    >,
-    /// cladefs: invoked once after all other fields of this open cell have dropped (board 8237,
-    /// board 11701): last field so its `Drop` runs after `local` and `uploader` are closed.
-    on_close: OnClose,
-}
-
-/// Typed close hook stored as the final field of [`OpenCell`] so it fires after the cell's
-/// underlying storage and uploader have fully dropped (board 8237, board 11701).
-#[derive(Default)]
-struct OnClose(std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>);
-
-impl Drop for OnClose {
-    fn drop(&mut self) {
-        if let Some(callback) = self.0.get_mut().unwrap_or_else(PoisonError::into_inner).take() {
-            callback();
-        }
-    }
-}
-
-/// cladefs: an open cell says it closed as it is dropped, its close done ([`OpenCell::on_close`]):
-/// what its writer's entry in the daemon's cell table waits for (board 14748).
-impl crate::cell_table::SaysClosed for OpenCell {
-    fn when_closed(&self, closed: Box<dyn FnOnce() + Send>) {
-        self.on_close(closed);
-    }
-
-    fn when_stuck(&self, stuck: Box<dyn Fn(Errno) + Send + Sync>) {
-        self.last_commits.when_stuck(stuck);
-    }
-}
-
-/// The barriers a write is ordered with (doc-4's `WRITE` flags).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct WriteBarriers<'a> {
-    /// A barrier precedes the write (`WRITE_BARRIER`).
-    pub before: bool,
-    /// A commit follows it (`WRITE_COMMIT`), which seals the extent it writes too.
-    pub after: Option<Commit>,
-    /// The root that commit sets, if any (`WRITE_ROOT`), as a `COMMIT`'s with `COMMIT_ROOT` does:
-    /// a sync's journal write, whose end the guest's filesystem records there (TASK-153.13).
-    pub root: Option<&'a [u8]>,
-}
-
-/// What a commit asks to wait for (board 7409): a guest's commit, which a replicated cell upgrades
-/// to its `replicated.fsync` / `Replicated` level (doc-21), or an ordering-only pre-barrier
-/// (`WRITE_BARRIER`), which orders prior writes ahead of the write it precedes without waiting for
-/// durability.
-#[derive(Clone, Copy)]
-enum CommitRequest {
-    AdmittedDisk,
-    Commit(Commit),
-    Barrier,
-}
-
-impl CommitRequest {
-    fn level(self) -> &'static str {
-        match self {
-            Self::Commit(commit) => commit.level(),
-            Self::Barrier | Self::AdmittedDisk => Commit::Ordered.level(),
-        }
-    }
-}
-
-/// Where upload lag is enforced for an ordered image commit. Both paths wait for a
-/// configured WAL. A guest disk admits work before taking the image lock so a stalled
-/// uploader cannot block faults that need that lock (board 17452).
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum UploadLag {
-    OnCommit,
-    OnGuestAdmission,
-}
-
-/// When a commit completes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Commit {
-    /// Once ordered: the open cell makes it local soon after.
-    Ordered,
-    /// Once uploaded (`COMMIT_UPLOADED`): its segments acknowledged by the bucket, if the open
-    /// cell has one; local, if not.
-    Uploaded,
-}
-
-impl Commit {
-    /// Its level's name, as doc-12 and the traces say it.
-    pub fn level(self) -> &'static str {
-        match self {
-            Commit::Ordered => "ordered",
-            Commit::Uploaded => "uploaded",
-        }
-    }
 }
 
 /// cladefs: the errno of the uploader's failure (`Failure::errno`): `EIO`, logged, for one the
@@ -385,35 +207,6 @@ fn fetch_errno(error: anyhow::Error) -> Errno {
         Ok(failure) => upload_errno(failure),
         Err(error) => errno(error),
     }
-}
-
-/// cladefs: lets `cell` go, and, if this was its last reference, closes it ([`OpenCell::close`]),
-/// holding no thread as it waits: as every holder of the daemon's open cells lets one go (doc-24),
-/// so that whichever holds it last, a connection's teardown, a request or a fork, closes it,
-/// awaited, and none closes it in its drop, which blocks. For a holder with nobody to tell that its
-/// close failed ([`release_checked`]), which is logged.
-pub async fn release(cell: Arc<OpenCell>) {
-    // Logged by the close itself, and what it lost kept by its host (`Host::lost_commits`).
-    let _ = release_checked(cell).await;
-}
-
-/// cladefs: [`release`], failing as its close does ([`OpenCell::close`]), if this was its last
-/// reference.
-pub async fn release_checked(cell: Arc<OpenCell>) -> Result<()> {
-    let Some(cell) = Arc::into_inner(cell) else { return Ok(()) };
-    // Mark closing synchronously before awaiting close so a concurrent opener waits for close
-    // instead of observing `claimed[id] == false` and failing with `EBUSY` (board 11340).
-    cell.mark_closing();
-    // Last-owner cleanup must outlive even a disconnected control call.
-    crate::caller::finish_to_end(cell.close()).await
-}
-
-/// cladefs: the span of a commit's wait for object storage to hold the commits up to `epoch`, or
-/// as many of them as its lag allows (`bucket_cell::trace`, TASK-258).
-fn upload_wait(epoch: u64) -> trace::Span {
-    let span = trace::Span::start("commit.upload_wait");
-    span.set_count(trace::COMMIT, epoch);
-    span
 }
 
 /// The errno of the open cell's error, as doc-4 has them: each of the open cell's errors its own,
@@ -473,158 +266,89 @@ pub(crate) fn full_disk(error: &anyhow::Error) -> bool {
     })
 }
 
-// cladefs: closing the open cell frees its cell to be opened again, though caches of its extents
-// may hold its open cell still, to read them.
-impl Drop for OpenCell {
-    fn drop(&mut self) {
-        // cladefs: closed already, as the daemon closes its open cells (TASK-685.3).
-        if self.closed {
-            return;
-        }
-        // cladefs: the daemon closes every open cell it has, awaited ([`release`]): under madsim,
-        // an open cell dropped open is one it let go of where it couldn't wait (doc-24);
-        // but for its host's dying, killed, which closes nothing, as a process killed doesn't.
-        // cladefs: nor one of an incarnation killed since, whose tasks the simulation may drop
-        // only as the host started again (`node_local::Incarnation`, board 14567).
-        if cfg!(madsim) && self.incarnation.is_gone() {
-            return;
-        }
-        // cladefs: under madsim or Falsim coverage builds (`falsim_cov`, board 15732), dropping
-        // an open cell unclosed is a daemon lifecycle bug (never reachable on a clean shutdown or
-        // error path once every holder closes via `open_cell::release`).
-        if (cfg!(madsim) || cfg!(falsim_cov)) && !std::thread::panicking() {
-            bucket_cell::buggify::always_fail(
-                "open_cell_dropped_open",
-                &format!("an open cell dropped open: {}", self.path.display()),
-            );
-            panic!(
-                "an open cell dropped open, {}: the daemon closes its open cells \
-                 (open_cell::release)",
-                self.path.display()
-            );
-        }
-        #[cfg(any(test, feature = "testing"))]
-        UNCLOSED_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // cladefs: its guest's boot, measured and written behind it as its evidence goes; release
-        // its adaptive base-hydration fork membership immediately so background GETs pause.
-        drop(self.hydration.take());
-        drop(self.evidence.take());
-        // cladefs: its uploader first, which closes its open segment, uploads what it made local
-        // and stops (TASK-192); then the open cell. Closing from the first: what waits for the
-        // close, as a fork of a version it made does, waits for its uploads too (TASK-644).
-        self.local.closing();
-        fail::fail_point!("open_cell::closing");
-        drop(self.uploader.take());
-        // cladefs: dropped unclosed, outside the simulation, closed here, waiting on the dropping
-        // thread, as its uploader's drop waits (board 2944): what closes an open cell awaits its
-        // close ([`release`]).
-        if let Err(err) = local_cell::wait_here(self.last_commits.close_once(&self.local)) {
-            log::error!("cladefs: closing an extent store: {err:#}");
-        }
-        if self.is_ephemeral() {
-            // Reclaim what is free now. No caller needs the reclaimed count.
-            let _ = self.host.cache().evict_owned_cell(self.cell(), Some(&self.local));
-        }
+/// A cell as one user of it has it, a guest's filesystem or the daemon working on it: the cell in
+/// memory ([`LiveCell`]), which it derefs to, what of it this user maps, and how it reads it. See
+/// the module docs.
+pub struct OpenCell {
+    live: Arc<LiveCell>,
+    window: WindowSlot,
+    /// The arenas of physical memory its extents' pages are of (TASK-43).
+    arenas: Arenas,
+    /// Of one opened for a guest, of a fork of a version, its version's read evidence of its
+    /// tenant's: what predicts its reads, fetched ahead, and its guest's boot, measured against it,
+    /// and recorded, if it records (`crate::evidence`, TASK-702.2, TASK-702.3).
+    evidence: Option<crate::evidence::Evidence>,
+    /// RAII membership guard for the host-wide adaptive [`crate::hydrate::HostHydrator`]
+    /// keyed by parent version [`bucket_cell::layout::Origin`] (board 15562).
+    hydration: Option<crate::hydrate::ForkGuard>,
+    /// Monotonic counter bumped whenever `OpenCell::free` replaces a live `DaxWindow` extent
+    /// mapping with zeros (hotbed review 270 finding 1489).
+    window_freed: std::sync::atomic::AtomicU64,
+    /// What reads its extents whose data is in the bucket: of the bucket its uploader keeps the
+    /// cell in, keeping what it fetches in the host's cache, if it has one.
+    fetcher: Arc<crate::bucket::HostFetcher>,
+    /// What its user holds the cell by, the last of its fields to go ([`Opening::attach_holding`]).
+    held: Option<Held>,
+}
+
+/// What a user of a cell in memory holds it by while it has it open, as the daemon's hold of the
+/// cell in its table is (`crate::cell_table::Hold`): let go once its [`OpenCell`] is wholly gone,
+/// whoever had the last of it, and nothing reads or writes the cell through it any more.
+pub type Held = Arc<dyn std::any::Any + Send + Sync>;
+
+impl std::ops::Deref for OpenCell {
+    type Target = LiveCell;
+
+    fn deref(&self) -> &LiveCell {
+        &self.live
     }
 }
 
-/// Counts `OpenCell` values dropped without calling `OpenCell::close` (native fallback path),
-/// letting native tests verify that `release_held_behind` / `open_cell::release` closed a cell
-/// rather than relying on synchronous `Drop` (board 15704, review 437 #2771).
-#[cfg(any(test, feature = "testing"))]
-static UNCLOSED_DROPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Lets `cell` go, and, if this was its last reference, closes it ([`OpenCell::close`]), holding no
+/// thread as it waits: as every holder of one of the daemon's lets it go (doc-24), so that whichever
+/// holds it last, a connection's teardown, a request or a fork, closes it, awaited. For a holder
+/// with nobody to tell that its close failed ([`release_checked`]), which is logged.
+pub async fn release(cell: Arc<OpenCell>) {
+    // Logged by the close itself, and what it lost kept by its host (`Host::lost_commits`).
+    let _ = release_checked(cell).await;
+}
 
-#[cfg(any(test, feature = "testing"))]
-pub fn unclosed_drops() -> usize {
-    UNCLOSED_DROPS.load(std::sync::atomic::Ordering::Relaxed)
+/// [`release`], failing as its close does ([`OpenCell::close`]), if this was its last reference.
+pub async fn release_checked(cell: Arc<OpenCell>) -> Result<()> {
+    let Some(cell) = Arc::into_inner(cell) else { return Ok(()) };
+    // Last-owner cleanup must outlive even a disconnected control call.
+    crate::caller::finish_to_end(cell.close()).await
 }
 
 impl OpenCell {
-    /// cladefs: marks this open cell's directory claim as closing synchronously before spawning or
-    /// awaiting [`OpenCell::close`], closing the window where a concurrent opener (`Here::open`,
-    /// `sync`, `opened_version`) could observe `claimed[id] == false` and fail with `EBUSY`
-    /// (board 11340).
-    pub fn mark_closing(&self) {
-        self.local.closing();
+    /// The cell in memory it is of.
+    pub fn live(&self) -> &Arc<LiveCell> {
+        &self.live
     }
 
-    /// cladefs: closes it as dropping it does, and returns once it is closed: its uploader's
-    /// uploads done and stopped (`Uploader::close`), and the open cell closed, which may be opened
-    /// again at once (TASK-685.3). Holds no thread while it waits for its uploader, as the daemon
-    /// closes its open cells; dropped unclosed, it blocks.
-    ///
-    /// It fails, closed all the same, if what it committed isn't all local, or its directory isn't
-    /// as its next opening would have it. Commits someone was answered for
-    /// ([`OpenCell::answers_for_commits`]) it tries to make local for as long as the host's disk may
-    /// yet take them ([`last_commits`], board 19668).
-    pub async fn close(mut self) -> Result<()> {
-        // Mark closing synchronously before any `.await` so concurrent openers wait (board 11340).
-        self.local.closing();
+    /// Lets the cell go: what its guest's boot read measured and written, and nothing of it mapped
+    /// or read ahead any more; and the cell itself closed ([`LiveCell::close`]), which it returns
+    /// the end of, if nothing else has it, as the daemon's cells in memory have another holder
+    /// until they are closed.
+    pub async fn close(self) -> Result<()> {
+        let Self { live, window, arenas, evidence, hydration, window_freed: _, fetcher, held } =
+            self;
+        // At once, before any wait: what opens the cell again meanwhile waits for its close (board
+        // 11340). Nothing else gets it from here, its one holder.
+        if Arc::strong_count(&live) == 1 {
+            live.local.closing();
+        }
         // Release adaptive base-hydration fork membership immediately so background GETs pause.
-        drop(self.hydration.take());
-        // cladefs: its guest's boot, measured and written first.
-        if let Some(evidence) = self.evidence.take() {
+        drop(hydration);
+        if let Some(evidence) = evidence {
             evidence.close().await;
         }
-        fail::fail_point!("open_cell::closing");
-        self.last_commits.make_local(&self.local).await;
-        if let Some(uploader) = self.uploader.take() {
-            uploader.close().await;
-        }
-        let closed = self.last_commits.close(&self.local).await.map_err(|err| {
-            log::error!("cladefs: closing an extent store: {err:#}");
-            errno(err)
-        });
-        if self.is_ephemeral() {
-            // Reclaim what is free now. No caller needs the reclaimed count.
-            let _ = self.host.cache().evict_owned_cell(self.cell(), Some(&self.local));
-        }
-        self.closed = true;
-        closed
-    }
-
-    /// cladefs: a VM is answered for its commits from now on, `Ordered` ones before they are local:
-    /// its daemon's flusher makes them so behind it, and its close those left.
-    pub fn answers_for_commits(&self) {
-        self.last_commits.answered();
-    }
-
-    /// cladefs: has the cell take back what a client's tries wasted of its room, writing again and
-    /// again what the disk refuses, if that is much ([`local_cell::LocalCell::take_back_waste`]).
-    /// For a client whose root says which of the cell's extents count, as a block device's does:
-    /// those it wrote since its last root are committed with no root naming them.
-    pub async fn take_back_waste(&self) -> Result<()> {
-        self.admit(Changing::Contents)?.local().take_back_waste().await.map_err(errno)
-    }
-
-    /// cladefs: its VM goes on from the state the cell opened with, as after a crash, should the
-    /// cell have closed without commits before ([`local_cell::Host::lost_commits`]), which its host
-    /// remembers no more: once the VM has it, nothing left to fail that would leave it without.
-    pub fn goes_on_without_lost(&self) {
-        if let Some(lost) = self.local.go_on_without_lost() {
-            log::error!("cladefs: opened again to be written, from what is left: {lost}");
-        }
-    }
-
-    /// cladefs: fails (`EIO`) if the cell closed without commits before, and its VM doesn't have it
-    /// yet ([`OpenCell::goes_on_without_lost`]): what works on the cell for another, through this
-    /// opening, would take what is left of it for the cell.
-    pub fn check_gone_on(&self) -> Result<()> {
-        match self.local.lost_before() {
+        drop((window, arenas, fetcher));
+        drop(held);
+        match Arc::into_inner(live) {
+            Some(live) => live.close().await,
             None => Ok(()),
-            Some(lost) => {
-                log::error!("cladefs: no VM goes on from what is left of it yet: {lost}");
-                Err(Errno::EIO)
-            }
         }
-    }
-
-    /// cladefs: returns why its close, which may outlive the cell's last holder, can't end for now,
-    /// once it can't ([`last_commits`]): for a call that awaits the close and is to be answered
-    /// meanwhile. Never, if it isn't stuck.
-    pub fn close_stuck(&self) -> impl std::future::Future<Output = Errno> + Send + use<> {
-        let last_commits = Arc::clone(&self.last_commits);
-        async move { last_commits.stuck().await }
     }
 
     /// Best-effort control hook: pushes this forked cell's or kept version's `Origin` straight to
@@ -635,7 +359,7 @@ impl OpenCell {
         if let Some(guard) = self.hydration.as_ref() {
             return self.host.hydrator().warm_origin(guard.origin());
         }
-        if let Some(origin) = self.forked_origin {
+        if let Some(origin) = self.version_origin() {
             return self.host.hydrator().warm_origin_with(origin, &self.local, &self.fetcher);
         }
         false
@@ -665,175 +389,11 @@ impl OpenCell {
             .await
     }
 
-    /// cladefs: where this open cell lives on the host.
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// cladefs: runs `callback` once the open cell finishes dropping, after `local` and `uploader`
-    /// have closed: notifies the daemon's cell table that a departing writer's cell is closed
-    /// (`crate::cell_table::CellTable::closed`, board 8237, board 11701).
-    // The extent daemon's (Linux).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used only on Linux"))]
-    pub fn on_close(&self, callback: impl FnOnce() + Send + 'static) {
-        let prev = self
-            .on_close
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .replace(Box::new(callback));
-        debug_assert!(prev.is_none(), "OpenCell::on_close registered twice");
-    }
-
-    /// cladefs: what it is, which says what may be done to it ([`CellAccess`]).
-    pub fn access(&self) -> CellAccess {
-        let at_version =
-            self.uploader.as_ref().is_some_and(local_cell::upload::Uploader::is_at_version);
-        let role = if at_version { CellRole::Version } else { CellRole::Writer };
-        CellAccess { role, public: self.is_public() }
-    }
-
-    /// cladefs: halts the open cell, as `why` says, unless it is already: a panic went through it
-    /// past its locks, as one serving a request of it, which a panic holding one of them does
-    /// itself. It serves nothing more ([`crate::halt`], TASK-153.16).
-    // The extent daemon's (Linux).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used only on Linux"))]
-    pub fn halt(&self, why: impl FnOnce() -> String) {
-        self.halt.halt(why);
-    }
-
-    /// cladefs: whether the open cell is halted ([`OpenCell::halt`]) or its at-version reader pin
-    /// has expired/been reaped (`ESTALE`): its requests fail with `EIO`, `EACCES` (shredded/forgot),
-    /// or `ESTALE` (lost reader pin).
-    // The extent daemon's (Linux).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used only on Linux"))]
-    pub fn is_halted(&self) -> bool {
-        self.halted().is_some()
-    }
-
-    /// cladefs: whether the underlying [`LocalCell`] has entered a permanent failed state
-    /// (review 288 finding 1655).
-    pub fn is_failed(&self) -> bool {
-        self.local.is_failed()
-    }
-
-    /// cladefs: the errno the open cell's requests fail with, if it is halted or its at-version
-    /// reader pin was lost ([`OpenCell::is_halted`]).
-    // The extent daemon's (Linux).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used only on Linux"))]
-    pub fn halted(&self) -> Option<Errno> {
-        if let Some(errno) = self.halt.errno() {
-            return Some(errno);
-        }
-        if self.uploader.as_ref().is_some_and(local_cell::upload::Uploader::is_pin_lost) {
-            return Some(Errno::ESTALE);
-        }
-        None
-    }
-
-    /// Checks both cell halt state and expiring version reader-pin liveness.
-    pub(super) fn check_live(&self) -> Result<()> {
-        self.halted().map_or(Ok(()), Err)
-    }
-
-    /// Bucket key of the expiring reader pin held by this at-version open cell, if any.
-    pub fn version_pin_key(&self) -> Option<String> {
-        self.uploader.as_ref().and_then(local_cell::upload::Uploader::version_pin_key)
-    }
-
-    /// Request a shorter close while preserving the work the next holder needs: a deletion needs
-    /// none of its last commits, should the host's disk refuse them.
-    pub fn hurry_close(&self) -> crate::cell_table::HurryClose {
-        let uploader = self.uploader.as_ref().map(local_cell::upload::Uploader::hurry_close);
-        let last_commits = Arc::clone(&self.last_commits);
-        Arc::new(move |request| {
-            if let Some(hurry) = &uploader {
-                hurry(request);
-            }
-            if request == crate::cell_table::CloseRequest::Delete {
-                last_commits.give_up();
-            }
-        })
-    }
-
-    /// cladefs: what has its uploader, once it stops, stop at once, uploading nothing more, which
-    /// its write-ahead log keeps for its next opening (TASK-216): what cladefsd has a writer that
-    /// waits for its going connection's open cell to close call. None for an open cell with no
-    /// uploader.
-    pub fn cut_short(&self) -> Option<crate::cell_table::Wanted> {
-        let uploader = self.uploader.as_ref()?;
-        Some(std::sync::Arc::new(uploader.cut_short()))
-    }
-
-    /// cladefs: as [`OpenCell::cut_short`], of an open cell closing for a hand-over, which takes
-    /// what the bucket lacks along: nobody uploads it here meanwhile.
-    pub fn cut_for_hand_over(&self) -> Option<crate::cell_table::Wanted> {
-        let hurry = self.uploader.as_ref()?.hurry_close();
-        Some(Arc::new(move || hurry(local_cell::upload::CloseRequest::HandOver)))
-    }
-
-    /// The number of the open cell's latest commit.
-    pub fn committed(&self) -> Result<u64> {
-        self.local.last_commit().map_err(errno)
-    }
-
-    /// cladefs: whether this open cell is a host-local ephemeral cell (doc-25).
-    pub fn is_ephemeral(&self) -> bool {
-        self.local.is_ephemeral()
-    }
-
-    /// cladefs: the kind of cell this open cell serves (`Sqlite`, `Memory`, or `Disk`).
-    pub fn kind(&self) -> Option<Kind> {
-        self.local.kind()
-    }
-
-    /// cladefs: quiesces an ephemeral cell for a host-local VM snapshot: verifies no extent is
-    /// open (`EBUSY` otherwise), flushes every ordered commit durably to the host's disk, folds
-    /// closed segments into its local checkpoint (punching freed runs), and returns the latest
-    /// commit number to guard stale restores (`EEXIST`). `EINVAL` for a bucket-backed cell.
-    pub async fn quiesce_ephemeral(&self) -> Result<u64, Error> {
-        let admitted = self.admit(Changing::Cell)?;
-        if !self.is_ephemeral() {
-            return Err(Errno::EINVAL.into());
-        }
-        self.at_rest(&admitted, async {
-            let committed = self.make_local().await?;
-            self.local.checkpoint(true).await.map_err(Error::new)?;
-            Ok(committed)
-        })
-        .await
-    }
-
     /// cladefs: what reads the extents the open cell holds whose data is in the bucket, at their
     /// locations there, keeping what it fetches in the host's cache, if its uploader has one
     /// (TASK-165.8).
     fn fetcher(&self) -> Arc<crate::bucket::HostFetcher> {
         self.fetcher.clone()
-    }
-
-    /// cladefs: the bucket the open cell's description names, which its cell is kept in: what its
-    /// daemon attaches it to (TASK-165.6).
-    pub fn bucket(&self) -> &Arc<bucket_cell::object_bucket::ObjectBucket> {
-        &self.bucket
-    }
-
-    /// cladefs: its open cell, for tests of what it holds and madsim reopening checks (board 15215).
-    #[cfg(any(test, feature = "testing", madsim))]
-    pub fn local(&self) -> &Arc<LocalCell<HostDir>> {
-        &self.local
-    }
-
-    /// cladefs: the open cell's uploader, if it has one.
-    #[cfg(test)]
-    pub fn uploader(&self) -> Option<&local_cell::upload::Uploader<HostDir>> {
-        self.uploader.as_ref()
-    }
-
-    /// cladefs: whether its open cell's map of the extents the bucket holds of its cell is
-    /// `other`'s, one map shared (`local_cell::LocalCell::shares_extents_with`, TASK-453).
-    #[cfg(test)]
-    pub fn shares_extents_with(&self, other: &Self) -> bool {
-        self.local.shares_extents_with(&other.local).unwrap()
     }
 
     /// cladefs: whether what its guest reads now is its boot's, which its version's read evidence
@@ -852,13 +412,6 @@ impl OpenCell {
         }
     }
 
-    /// cladefs: of a fork of a version, the version and its keys, as its uploader says them
-    /// (`Uploader::forked_from`): for tests of its read evidence.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn forked_from(&self) -> Option<local_cell::upload::Forked> {
-        self.uploader.as_ref()?.forked_from()
-    }
-
     /// cladefs: of an open cell opened for a guest, a fork of a version, what its version's read
     /// evidence predicts it reads (TASK-702.2).
     #[cfg(test)]
@@ -873,14 +426,6 @@ impl OpenCell {
         self.evidence.as_ref()
     }
 
-    /// cladefs: `extent`'s length, and whether it is open, if its open cell holds it, as reads ask
-    /// (`local_cell::LocalCell::extent`); and as traces of reads name it (TASK-702.1).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used only on Linux"))]
-    pub fn stored_extent(&self, extent: ExtentId) -> Result<Option<(u64, bool)>> {
-        self.check_live()?;
-        self.local.extent(extent).map_err(errno)
-    }
-
     /// cladefs: a read's of `extent` from the extent cache ([`OpenCell::read_cached`]).
     #[cfg(test)]
     pub async fn read_from_cache(
@@ -892,95 +437,12 @@ impl OpenCell {
         self.read_cached(extent, offset, data).await
     }
 
-    /// The cell whose extents the guest mints, by its ID, in its cell (lock-free, review 494
-    /// #3103).
-    pub fn cell(&self) -> CellId {
-        self.local.cell()
-    }
-
-    /// Holds the underlying `LocalCell::state` lock for tests verifying lock-free metrics paths
-    /// (review 494 #3103).
-    #[cfg(feature = "tests-kms")]
-    pub fn hold_state_for_test(&self) -> impl Drop + '_ {
-        self.local.hold_state_for_test()
-    }
-
-    /// The initial taking's holder ID of this open cell's bucket uploader, if any (review 444
-    /// #2812).
-    pub fn holder(&self) -> Option<u64> {
-        self.uploader.as_ref().and_then(local_cell::upload::Uploader::initial_holder)
-    }
-
-    /// cladefs: the bytes the cell's files take of the host's disk, as its open cell's footprint
-    /// counts them: what is not acknowledged in the bucket yet, and the open segment (doc-22).
-    pub fn disk_bytes(&self) -> u64 {
-        self.local.dir().footprint().bytes()
-    }
-
-    /// cladefs: what the cell is charged against its host disk's allowance and its tenant's limit
-    /// and share: what its files take, what its own work may still add for them, by how it frames
-    /// and seals ([`local_cell::footprint::Reserve`]), and its writes admitted not yet landed
-    /// (doc-22, board 14868).
-    pub fn disk_charged(&self) -> u64 {
-        self.local.dir().footprint().charged()
-    }
-
-    /// Lets disk metrics sample the current allotment without keeping the cell
-    /// or its footprint alive across detach.
-    pub fn disk_footprint(&self) -> std::sync::Weak<local_cell::footprint::Footprint> {
-        Arc::downgrade(self.local.dir().footprint())
-    }
-
-    /// cladefs: grants the cell's guest `ceiling` bytes to hold, as `INFO`'s `used` counts them:
-    /// its writes within it are never refused for room after (doc-4's `RESERVE`, board 14982).
-    /// `ENOSPC` if the cell's disk, or its tenant's limits, have no room for it, the grant as it
-    /// was; none at 0.
-    pub fn grant(&self, ceiling: u64) -> Result<()> {
-        let _admitted = self.admit(Changing::Contents)?;
-        self.local.grant(ceiling).map_err(errno)
-    }
-
-    /// cladefs: what the cell's guest was granted to hold, if anything (board 14982).
-    pub fn granted(&self) -> Result<Option<u64>> {
-        self.check_live()?;
-        self.local.granted().map_err(errno)
-    }
-
-    /// What the open cell holds (`INFO`).
-    pub fn info(&self) -> Result<ExtentInfo> {
-        self.check_live()?;
-        let info = self.local.info().map_err(errno)?;
-        // cladefs: from its writer's range, with an uploader (doc-7, The head).
-        let floor = self.uploader.as_ref().map_or(0, local_cell::upload::Uploader::next_sequence);
-        Ok(ExtentInfo {
-            capacity: info.capacity,
-            used: info.used,
-            available: info.available,
-            next_sequence: info.next_sequence,
-            sequence_floor: floor,
-        })
-    }
-
-    /// All live extents of this cell with sequence number `>= since` (review 541 #3504, review 550
-    /// #3554).
-    pub fn live_extents_since(&self, since: u64) -> Result<Vec<ExtentId>> {
-        self.check_live()?;
-        self.local.live_extents_since(since).map_err(errno)
-    }
-
-    /// Up to `limit` sorted sequence numbers of live extents owned by this cell with
-    /// `sequence >= since` (review 550 #3555).
-    pub fn live_extents_since_page(&self, since: u64, limit: usize) -> Result<Vec<u64>> {
-        self.check_live()?;
-        self.local.live_extents_since_page(since, limit).map_err(errno)
-    }
-
     /// Spawns a bounded background warm wave hydrating up to 160 newest single-part remote
     /// segments (`<= extent_frame::PART` uncompressed live data, capped at 64 MiB uncompressed
     /// estimate; actual RAM admission is strictly bounded to half of governed `PartMemory`) into
-    /// `PartCache` and `PartMemory` (board 16874). Holds only a `Weak<OpenCell>` liveness check
-    /// so it never blocks cell close or `Kept` adoption.
-    pub fn spawn_warm_small_segments(self: &Arc<Self>) {
+    /// `PartCache` and `PartMemory` (board 16874). It goes on for as long as the
+    /// cell is in memory, this view of it gone, and keeps it from nothing.
+    pub fn spawn_warm_small_segments(&self) {
         if !self.fetcher.keeps_parts() {
             return;
         }
@@ -996,7 +458,7 @@ impl OpenCell {
         if keys.is_empty() {
             return;
         }
-        let alive = Arc::downgrade(self);
+        let alive = Arc::downgrade(&self.live);
         self.fetcher.spawn_warm_small_segments(keys, move || alive.strong_count() > 0);
     }
 
@@ -1072,42 +534,6 @@ impl OpenCell {
             fetcher: self.fetcher.clone(),
         };
         crate::evidence::prefetch_extents(reading, extents, how, should_continue).await;
-    }
-
-    /// cladefs: what its cell holds, the bytes (TASK-49) and the number of its extents (TASK-454),
-    /// and whose: its cell's own, or inherited. Kept on as they change, not counted now: as cheap
-    /// as [`OpenCell::info`], however many extents it holds.
-    pub fn holding(&self) -> Result<CellHolding> {
-        self.check_live()?;
-        let info = self.local.info().map_err(errno)?;
-        Ok(CellHolding {
-            bytes: Whose { own: info.own, inherited: info.inherited },
-            extents: Whose { own: info.own_extents, inherited: info.inherited_extents },
-        })
-    }
-
-    /// Stages purely in-memory quota headroom up to `capacity` for an in-flight disk growth so
-    /// copy-on-write metadata and dirty-page writes during the growth never hit `ENOSPC` under the
-    /// old quota while the next root-bearing commit atomically persists both the new root and the
-    /// new capacity together (board 15661, hotbed review 428 #2675/#2676).
-    pub fn stage_capacity_growth(
-        &self,
-        capacity: u64,
-    ) -> Result<Option<local_cell::CapacityGrowth<HostDir>>> {
-        let admitted = self.admit(Changing::Capacity)?;
-        admitted.local().stage_capacity_growth(capacity).map_err(errno)
-    }
-
-    /// Sets the most bytes the open cell's extents may hold, in a commit of its own: grows it, or
-    /// shrinks it no lower than what its extents hold (`ENOSPC`). The guest's filesystem, which may
-    /// hold more, agrees to a shrink first (the extent daemon's `RESIZE` asks it). Returns once the
-    /// commit is Wal or Local, as the cell's level says ([`OpenCell::make_wal_or_local`]).
-    pub async fn set_capacity(&self, capacity: u64) -> Result<()> {
-        // Whoever has it open: its VM's writer, one that only reads it, or the daemon for another.
-        self.check_gone_on()?;
-        let admitted = self.admit(Changing::Capacity)?;
-        admitted.local().set_capacity(capacity).await.map_err(errno)?;
-        self.make_wal_or_local().await
     }
 
     /// Reads the bytes at `offset` in `extent` into `buffers`, in order (`READ`). Blocks never
@@ -1264,60 +690,6 @@ impl OpenCell {
         }
     }
 
-    /// Writes as [`write`](Self::write) does, ordered with `barriers` (`WRITE`'s flags): one
-    /// request, where each is a round trip from the guest.
-    pub async fn write_with_barriers(
-        &self,
-        extent: ExtentId,
-        offset: u64,
-        buffers: &[VolatileSlice<'_>],
-        barriers: WriteBarriers<'_>,
-    ) -> Result<()> {
-        // A root is set by the commit after the write: there is none to set it.
-        if barriers.root.is_some() && barriers.after.is_none() {
-            return Err(Errno::EINVAL);
-        }
-        if barriers.before {
-            self.commit_request(None, None, CommitRequest::Barrier).await?;
-        }
-        self.write(extent, offset, buffers).await?;
-        match barriers.after {
-            None => Ok(()),
-            Some(commit) => self.commit_with(barriers.root, commit).await,
-        }
-    }
-
-    /// Writes the bytes of `buffers`, in order, at `offset` in `extent`, which must be the open
-    /// cell's cell's, and open (`WRITE`).
-    pub async fn write(
-        &self,
-        extent: ExtentId,
-        offset: u64,
-        buffers: &[VolatileSlice<'_>],
-    ) -> Result<()> {
-        self.write_or_say_why(extent, offset, buffers).await.map_err(errno)
-    }
-
-    /// cladefs: [`write`](Self::write), whose error is its errno and says whether the cell itself is
-    /// full ([`is_cell_full`]).
-    pub async fn write_or_say_why(
-        &self,
-        extent: ExtentId,
-        offset: u64,
-        buffers: &[VolatileSlice<'_>],
-    ) -> std::result::Result<(), anyhow::Error> {
-        let admitted = self.admit(Changing::Contents)?;
-        let len = buffers.iter().map(VolatileSlice::len).sum::<usize>();
-        let _opening = self.opening.read(&self.halt).await?;
-        // cladefs: from `buffers` to the open cell's file, a piece at a time, as the extent
-        // daemon's memory holds no more of a request (TASK-149.17).
-        let fill = |at: u64, piece: &mut [u8]| {
-            gather(buffers, at as usize, piece);
-        };
-        let written = admitted.local().write_with(extent, offset, len as u64, Self::PIECE, fill);
-        written.await.map_err(write_error)
-    }
-
     /// Frees `extent`, if the open cell holds it (`FREE`).
     pub fn free(&self, extent: ExtentId) -> Result<()> {
         let admitted = self.admit(Changing::Contents)?;
@@ -1347,584 +719,10 @@ impl OpenCell {
         Ok(())
     }
 
-    /// Commits what was written and freed, and `root` as the open cell's root if given, uploaded
-    /// (`COMMIT` with `COMMIT_UPLOADED`). It seals the extents written before it; cladefs: no
-    /// window maps any of them, and nothing in a window changes.
-    pub async fn commit(&self, root: Option<&[u8]>) -> Result<()> {
-        self.commit_with(root, Commit::Uploaded).await
-    }
-
-    /// cladefs: commits as [`OpenCell::commit`] does, but completing once ordered: a barrier,
-    /// ordering what came before before what comes after (`COMMIT` without `COMMIT_UPLOADED`).
-    /// [`OpenCell::flush`] makes the commits ordered so far local.
-    pub async fn commit_ordered(&self, root: Option<&[u8]>) -> Result<()> {
-        self.commit_with(root, Commit::Ordered).await
-    }
-
-    /// Finish an ordered image update whose caller already applied upload backpressure.
-    pub async fn commit_admitted_disk(
-        &self,
-        root: Option<&[u8]>,
-        capacity: Option<u64>,
-    ) -> Result<()> {
-        self.commit_request(root, capacity, CommitRequest::AdmittedDisk).await
-    }
-
-    /// cladefs: commits as [`OpenCell::commit_ordered`] does, completing once ordered and within
-    /// its uploader's lag, but not waiting for the host's WAL that a `Fsync::Wal` cell's ordered
-    /// commit waits for: for a caller that acknowledges nothing until [`OpenCell::durable`] says,
-    /// allowing durability waits for different cells to overlap (board 16889).
-    pub async fn commit_ordered_unwaited(&self, root: Option<&[u8]>) -> Result<()> {
-        self.commit_request(root, None, CommitRequest::Barrier).await
-    }
-
-    /// cladefs: returns once the commits ordered so far are crash-durable: replicated to Peer WAL
-    /// for a `Fsync::Wal` cell ([`OpenCell::waits_for_wal`]), else uploaded to the bucket
-    /// ([`OpenCell::make_uploaded`], or flushed locally if the cell has no uploader). What
-    /// [`OpenCell::commit_ordered_unwaited`] leaves to its caller.
-    pub async fn durable(&self) -> Result<()> {
-        if self.waits_for_wal() {
-            self.make_wal_durable().await
-        } else {
-            self.make_uploaded().await
-        }
-    }
-
-    /// Like [`OpenCell::commit_ordered`], atomically setting the cell's durable capacity to
-    /// `capacity` in the same commit as `root` (board 15661, hotbed review 429 #2689).
-    pub async fn commit_ordered_with_capacity(
-        &self,
-        root: Option<&[u8]>,
-        capacity: u64,
-    ) -> Result<()> {
-        self.commit_request(root, Some(capacity), CommitRequest::Commit(Commit::Ordered)).await
-    }
-
-    /// cladefs: closes the open segment at a commit, as a commit waiting for its upload does, and
-    /// returns once every segment closed is framed: for tests of what framing costs (TASK-330.2).
-    #[cfg(test)]
-    pub async fn frame_open_segment(&self) -> Result<()> {
-        self.local.close_segment().map_err(errno)?;
-        self.commit_ordered(None).await?;
-        self.local.flush().await.map_err(errno)?;
-        self.local.wait_framed().await.map_err(errno)
-    }
-
-    /// Makes the commits ordered so far durable on the host's local disk (`cell_dir`).
-    pub async fn flush(&self) -> Result<()> {
-        self.local.flush().await.map_err(errno)
-    }
-
-    /// cladefs: makes the commits ordered so far local, and does nothing more
-    /// ([`LocalCell::flush_commits`](local_cell::LocalCell::flush_commits)): failing, it leaves the
-    /// cell as good as it was, unless the disk's error is none that passes.
-    pub async fn flush_commits(&self) -> Result<()> {
-        self.local.flush_commits().await.map_err(|refused| errno(refused.into_cause()))
-    }
-
-    /// cladefs: `Ok` if the open cell takes a request changing `what` of it: the one gate every
-    /// such request passes first, each refused for the same reasons, the first that holds: the open
-    /// cell closed, halted ([`crate::halt`]), which serves nothing more; its role ([`CellAccess`]);
-    /// or its uploader failed for good ([`OpenCell::uploading`]), whose open cell's commits, and
-    /// what they would hold, are its cell's no more (doc-4: `EROFS` on `WRITE`, `FREE` and `COMMIT`
-    /// once another host took the head). Requests passing their own checks, each its own, let a
-    /// halted open cell resize (TASK-611), a fenced one commit (TASK-550) and make versions
-    /// (TASK-612).
-    pub(super) fn admit(&self, what: Changing) -> Result<Admitted<'_>> {
-        if self.closed {
-            return Err(Errno::EBADF);
-        }
-        self.check_live()?;
-        let access = self.access();
-        match what {
-            Changing::Contents => access.may_write(),
-            Changing::Capacity => access.may_resize(),
-            Changing::Versions => access.may_version(),
-            Changing::Cell => access.may_manage(),
-        }?;
-        self.uploading()?;
-        Ok(Admitted(self))
-    }
-
-    /// cladefs: `Ok` unless the open cell's uploader stopped, failed: the open cell's commits are
-    /// its cell's no more, as once a later placement took its cell (`EROFS`, TASK-364), so nothing
-    /// changes it from then on ([`OpenCell::admit`]).
-    pub fn uploading(&self) -> Result<()> {
-        match self.uploader.as_ref().and_then(|uploader| uploader.failed()) {
-            Some(failure) => Err(upload_errno(failure)),
-            None => Ok(()),
-        }
-    }
-
-    /// Makes the commits ordered so far durable on the Peer WAL and guarantees
-    /// `<C>head.wal == Some(wal_id)` via CAS before returning (board 16717, board 17272), then
-    /// respects local cell-disk pressure via [`Self::within_lag`].
-    async fn make_wal_durable(&self) -> Result<()> {
-        self.sync_ordered_wal().await?;
-        self.within_lag().await
-    }
-
-    async fn sync_ordered_wal(&self) -> Result<()> {
-        let epoch = self.local.last_commit().map_err(errno)?;
-        if let Some(uploader) = self.uploader.as_ref() {
-            upload_wait(epoch)
-                .run_async(uploader.make_wal_durable(epoch))
-                .await
-                .map_err(upload_errno)?;
-        }
-        Ok(())
-    }
-
-    /// cladefs: makes the commits ordered so far Wal, for a cell whose guests' `fsync`s are
-    /// ([`OpenCell::waits_for_wal`]): on its backup peer, or in the bucket, so that losing this host
-    /// loses none; Local, for any other. What answers a request that commits and isn't a guest's
-    /// `COMMIT`, a resize or a version, waits for: before, those of a `Wal` cell were answered
-    /// Local, and went with the host.
-    pub async fn make_wal_or_local(&self) -> Result<()> {
-        match self.waits_for_wal() {
-            true => self.sync_ordered_wal().await,
-            false => self.flush().await,
-        }
-    }
-
-    /// Returns whether guest `fsync` commits on this open cell wait for the distributed Peer WAL
-    /// (`Fsync::Wal`) rather than completing asynchronously as `Ordered`.
-    pub fn waits_for_wal(&self) -> bool {
-        self.uploader.as_ref().is_some_and(|uploader| uploader.waits_for_wal())
-    }
-
-    /// The bucket taking behind this live connection, once it has a writer.
-    pub fn writer_epoch(&self) -> Option<u64> {
-        self.uploader.as_ref()?.writer_epoch()
-    }
-
-    /// Returns the backup peer currently attached to this cell's bucket head, if any.
-    pub fn wal_peer(&self) -> Option<bucket_cell::layout::WalPeer> {
-        self.uploader.as_ref().and_then(|uploader| uploader.wal_peer())
-    }
-
-    /// Makes the commits ordered so far uploaded, if the open cell has an uploader; local, if not.
-    async fn make_uploaded(&self) -> Result<()> {
-        let epoch = self.make_local().await?;
-        match self.uploader.as_ref() {
-            Some(uploader) => {
-                let uploaded = uploader.uploaded(epoch);
-                upload_wait(epoch).run_async(uploaded).await.map_err(upload_errno)
-            }
-            None => Ok(()),
-        }
-    }
-
-    /// cladefs: makes every commit ordered so far local, and returns the commit number of the
-    /// latest: what [`OpenCell::uploaded`] waits for. It blocks on the open cell's I/O.
-    pub async fn make_local(&self) -> Result<u64> {
-        let epoch = self.local.last_commit().map_err(errno)?;
-        self.flush().await?;
-        Ok(epoch)
-    }
-
-    /// cladefs: returns once the commits up to `epoch` ([`OpenCell::make_local`]) are in
-    /// object storage, as [`OpenCell::wait_uploaded`] does: a future, which holds no thread
-    /// while it waits (TASK-43.6). `ENOTSUP` without an uploader.
-    pub fn uploaded(
-        &self,
-        epoch: u64,
-    ) -> impl std::future::Future<Output = Result<()>> + Send + use<> {
-        let waiting = self.uploader.as_ref().map(|uploader| uploader.uploaded(epoch));
-        async move {
-            match waiting {
-                Some(waiting) => waiting.await.map_err(upload_errno),
-                None => Err(Errno::ENOTSUP),
-            }
-        }
-    }
-
-    /// Synchronously clears `<C>head.wal_peer = None` and drops the backup peer once cold object
-    /// storage has acknowledged every WAL-durable commit (used by `SyncCell`).
-    pub fn detach_wal_if_caught_up(
-        &self,
-    ) -> impl std::future::Future<Output = Result<()>> + Send + use<> {
-        let detaching = self.uploader.as_ref().map(|uploader| uploader.detach_wal_if_caught_up());
-        async move {
-            match detaching {
-                Some(detaching) => detaching.await.map_err(upload_errno),
-                None => Ok(()),
-            }
-        }
-    }
-
-    /// cladefs: what the open cell's uploader has done, and has left to do, if it has one
-    /// (TASK-50.5).
-    pub fn upload_status(&self) -> Result<Option<local_cell::upload::UploadStatus>> {
-        let uploading = self.uploader.as_ref().filter(|uploader| !uploader.is_at_version());
-        uploading.map(|uploader| uploader.status().map_err(upload_errno)).transpose()
-    }
-
-    /// cladefs: waits until every commit ordered so far is uploaded, as before
-    /// a clean stop (TASK-39.7). `ENOTSUP` without an uploader.
-    pub async fn wait_uploaded(&self) -> Result<()> {
-        if self.uploader.as_ref().is_none() {
-            return Err(Errno::ENOTSUP);
-        }
-        self.make_uploaded().await
-    }
-
-    /// Returns a `'static` future resolving once all currently committed epochs are acknowledged in
-    /// the bucket, without retaining a strong reference to `OpenCell` (so the `OpenCell` can be
-    /// parked in `Kept` and adopted in-place by a foreground writer while a background drainer
-    /// waits for cold upload completion; board 17273).
-    pub fn wait_uploaded_future(&self) -> Result<futures::future::BoxFuture<'static, Result<()>>> {
-        let uploader = self.uploader.as_ref().ok_or(Errno::ENOTSUP)?;
-        let epoch = self.local.last_commit().map_err(errno)?;
-        let uploaded = uploader.uploaded(epoch);
-        Ok(Box::pin(
-            async move { upload_wait(epoch).run_async(uploaded).await.map_err(upload_errno) },
-        ))
-    }
-
-    /// Writes `slices` at offset 0 of `extent` and immediately commits `root` (and optional
-    /// `capacity`) at `Commit::Ordered` durability (Peer WAL when `waits_for_wal()`).
-    ///
-    /// Holding `LocalCell`'s commit lock and write gate across both steps guarantees `slices` are
-    /// the exact plaintext of `extent`, allowing the WAL encoder to copy them directly without
-    /// reading and AES-XTS decrypting `extent` back from `LocalCell`.
-    ///
-    /// Its error is its errno, and says whether the cell itself is full ([`is_cell_full`]).
-    pub async fn write_and_commit_ordered(
-        &self,
-        extent: ExtentId,
-        slices: &[&[u8]],
-        root: Option<&[u8]>,
-        capacity: Option<u64>,
-    ) -> std::result::Result<(), (local_cell::WriteCommitPhase, anyhow::Error)> {
-        self.write_and_commit_ordered_with_cb(
-            extent,
-            slices,
-            root,
-            capacity,
-            None,
-            UploadLag::OnCommit,
-        )
-        .await
-    }
-
-    pub async fn write_and_commit_ordered_with_cb(
-        &self,
-        extent: ExtentId,
-        slices: &[&[u8]],
-        root: Option<&[u8]>,
-        capacity: Option<u64>,
-        on_durable: Option<&mut (dyn FnMut() + Send)>,
-        lag: UploadLag,
-    ) -> std::result::Result<(), (local_cell::WriteCommitPhase, anyhow::Error)> {
-        let span = trace::Span::start("store.commit");
-        span.set_cell(self.cell());
-        let level = if self.waits_for_wal() { "wal" } else { "ordered" };
-        span.set(trace::LEVEL, level);
-        let mut phase = local_cell::WriteCommitPhase::Write;
-        let res = span
-            .run_async(async {
-                let admitted = self.admit(Changing::Contents)?;
-                if capacity.is_some() {
-                    phase = local_cell::WriteCommitPhase::Commit;
-                    drop(self.admit(Changing::Capacity)?);
-                    phase = local_cell::WriteCommitPhase::Write;
-                }
-                let started = std::time::Instant::now();
-                // Hold `opening.read` ONLY across the local write+commit, releasing it before
-                // waiting for WAL sync, head attach, or upload lag (review 1019 #5627). Defer any
-                // raw-segment write-behind until after `on_durable` wakes the guest.
-                let (res, behind) = {
-                    let _opening = self.opening.read(&self.halt).await?;
-                    let committing = std::time::Instant::now();
-                    let out = admitted
-                        .local()
-                        .write_and_commit_ordered_deferred(extent, slices, root, capacity)
-                        .await
-                        .map_err(|(err_phase, err)| {
-                            phase = err_phase;
-                            write_error(err)
-                        })?;
-                    stats::add_since(Counter::CommitStoreNs, committing);
-                    out
-                };
-                phase = local_cell::WriteCommitPhase::Commit;
-                let waiting = std::time::Instant::now();
-                let waited = async {
-                    if let Some(uploader) = self.uploader.as_ref()
-                        && uploader.waits_for_wal()
-                    {
-                        upload_wait(res.epoch)
-                            .run_async(uploader.make_wal_durable(res.epoch))
-                            .await
-                            .map_err(upload_errno)?;
-                    }
-                    if lag == UploadLag::OnCommit {
-                        self.within_lag().await
-                    } else {
-                        self.uploading()
-                    }
-                }
-                .await;
-                stats::add_since(Counter::CommitWaitNs, waiting);
-                stats::count_since(Counter::Commits, Counter::CommitNs, started);
-                if waited.is_ok()
-                    && let Some(cb) = on_durable
-                {
-                    cb();
-                }
-                if let Some(behind) = behind {
-                    behind.run().await;
-                }
-                waited.map_err(anyhow::Error::from)
-            })
-            .await;
-        res.map_err(|e| (phase, e))
-    }
-
-    /// Whether commits ordered are not yet durable on local disk: waiting for
-    /// [`OpenCell::flush`], or taken by a flush in flight, which it waits for.
-    pub fn flush_pending(&self) -> bool {
-        self.local.flush_pending()
-    }
-
-    /// Whether periodic background local flushing (`flush_behind`) still has work for this cell.
-    pub fn background_flush_pending(&self, _grace: std::time::Duration) -> bool {
-        self.local.flush_pending()
-    }
-
-    /// cladefs: a listener told once a commit is ordered after it was made
-    /// ([`LocalCell::listen_ordered`](local_cell::LocalCell::listen_ordered)): what its daemon's
-    /// flusher sleeps on while nothing is pending.
-    pub fn listen_ordered(&self) -> event_listener::EventListener {
-        self.local.listen_ordered()
-    }
-
-    /// cladefs: counts a turn its daemon took at making its commits local, whether or not it
-    /// flushed: a commit made before a turn began is local once the turn ends (TASK-110).
-    pub fn flush_turned(&self) {
-        self.flush_turns.fetch_add(1, std::sync::atomic::Ordering::Release);
-    }
-
-    /// cladefs: the turns its daemon has taken at making its commits local ([`flush_turned`]).
-    ///
-    /// [`flush_turned`]: OpenCell::flush_turned
-    pub fn flush_turns(&self) -> u64 {
-        self.flush_turns.load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    /// cladefs: in a span of its own, `store.commit` (`bucket_cell::trace`, TASK-258), whose
-    /// children are its phases: `commit.seal` and `commit.write`, the open cell's; then, local or
-    /// uploaded, `store.flush`, and `commit.upload_wait` as it waits for object storage.
-    async fn commit_with(&self, root: Option<&[u8]>, commit: Commit) -> Result<()> {
-        self.commit_request(root, None, CommitRequest::Commit(commit)).await
-    }
-
-    /// Commits for `request`, tracing and counting the commit (board 7409).
-    async fn commit_request(
-        &self,
-        root: Option<&[u8]>,
-        capacity: Option<u64>,
-        request: CommitRequest,
-    ) -> Result<()> {
-        let span = trace::Span::start("store.commit");
-        span.set_cell(self.cell());
-        let level = match request {
-            CommitRequest::Commit(Commit::Ordered) | CommitRequest::AdmittedDisk
-                if self.waits_for_wal() =>
-            {
-                "wal"
-            }
-            other => other.level(),
-        };
-        span.set(trace::LEVEL, level);
-        span.run_async(async {
-            let admitted = self.admit(Changing::Contents)?;
-            if capacity.is_some() {
-                drop(self.admit(Changing::Capacity)?);
-            }
-            let started = std::time::Instant::now();
-            let committed = self.commit_and_wait(&admitted, root, capacity, request).await;
-            stats::count_since(Counter::Commits, Counter::CommitNs, started);
-            committed
-        })
-        .await
-    }
-
-    /// Commits, and waits as `request` says: for the uploader's lag, the host's disk, or object
-    /// storage; the commit's phases, each counted ([`stats::Stats::commits`]).
-    async fn commit_and_wait(
-        &self,
-        admitted: &Admitted<'_>,
-        root: Option<&[u8]>,
-        capacity: Option<u64>,
-        request: CommitRequest,
-    ) -> Result<()> {
-        let committing = std::time::Instant::now();
-        match capacity {
-            Some(cap) => {
-                admitted.local().commit_ordered_with_capacity(root, cap).await.map_err(errno)?
-            }
-            None => admitted.local().commit_ordered(root).await.map_err(errno)?,
-        }
-        stats::add_since(Counter::CommitStoreNs, committing);
-        let waiting = std::time::Instant::now();
-        let waited = match request {
-            CommitRequest::AdmittedDisk => {
-                if self.waits_for_wal() {
-                    self.sync_ordered_wal().await?;
-                }
-                self.uploading()
-            }
-            CommitRequest::Barrier => self.within_lag().await,
-            CommitRequest::Commit(Commit::Uploaded) => self.make_uploaded().await,
-            CommitRequest::Commit(Commit::Ordered) if self.waits_for_wal() => {
-                self.make_wal_durable().await
-            }
-            CommitRequest::Commit(Commit::Ordered) => self.within_lag().await,
-        };
-        stats::add_since(Counter::CommitWaitNs, waiting);
-        waited
-    }
-
-    /// Non-blocking check for whether this cell is currently within its lag bound, its share of a
-    /// disk under pressure (board 17452). Returns `Ok(true)` immediately when no
-    /// uploader is attached or no backpressure wait is needed, `Ok(false)` when a caller should
-    /// await [`Self::within_lag`], and `Err` on a terminal uploader or local-cell failure.
-    pub fn is_within_lag(&self) -> Result<bool> {
-        let Some(uploader) = self.uploader.as_ref() else { return Ok(true) };
-        // Its cell's failure first, whatever its uploader says, as [`Self::within_lag`] does.
-        self.local.last_commit().map_err(errno)?;
-        uploader.is_within_lag().map_err(upload_errno)
-    }
-
-    /// Whether local disk headroom for an incoming write of `incoming_bytes` plus `margin` is
-    /// tight (host disk under pressure or close to an allotment, pressure-share, or disk cap).
-    pub fn disk_headroom_tight(&self, incoming_bytes: u64, margin: u64) -> bool {
-        self.disk_footprint().upgrade().is_some_and(|fp| fp.headroom_tight(incoming_bytes, margin))
-    }
-
-    /// cladefs: returns once the open cell is within its lag bound: at once, unless it is past its
-    /// share of a disk under pressure with segments not uploaded, whatever its `Fsync` (doc-7, The
-    /// lag bound), so that the host's disk holds no more. Fails at once if its uploader did for
-    /// good (TASK-550, TASK-582).
-    pub async fn within_lag(&self) -> Result<()> {
-        let Some(uploader) = self.uploader.as_ref() else { return Ok(()) };
-        let epoch = self.local.last_commit().map_err(errno)?;
-        upload_wait(epoch).run_async(uploader.lag()).await.map_err(upload_errno)
-    }
-
-    /// The root as of the last commit, empty if none set one (`ROOT`).
-    pub fn root(&self) -> Result<Vec<u8>> {
-        self.check_live()?;
-        self.local.root().map_err(errno)
-    }
-
-    /// cladefs: commits what the open cell's block image freed after its last commit, if it did: a
-    /// `BlockDevice` frees what its new root no longer names once that root is committed, and leaves
-    /// the frees to its next commit. To call once the image is flushed and nothing writes it, before
-    /// what asks the cell to be at rest: a version, a checkpoint.
-    pub async fn commit_image_frees(&self) -> Result<()> {
-        if self.is_quiescent()? {
-            return Ok(());
-        }
-        self.commit_ordered(None).await
-    }
-
-    /// cladefs: runs `then` once nothing is open, and none comes between: `EBUSY` with an extent
-    /// open. Private pages, whose bytes no extent holds (TASK-203, backlog doc-13), are its VM
-    /// process's, which refuses its snapshot while it holds any, before it asks for the version
-    /// (doc-26).
-    async fn at_rest<T>(
-        &self,
-        _admitted: &Admitted<'_>,
-        then: impl Future<Output = Result<T, Error>>,
-    ) -> Result<T, Error> {
-        let _admitted = self.admit(Changing::Cell)?;
-        let _opening = self.opening.write(&self.halt).await?;
-        if !self.is_quiescent()? {
-            let open = "changes since the last commit are uncommitted (an extent open, a free)";
-            return Err(Error::new(anyhow::Error::new(Errno::EBUSY).context(open)));
-        }
-        then.await
-    }
-
-    /// cladefs: whether the open cell holds what `other` does, as of their last commits: the same
-    /// root, and the same extents, of the same lengths, its ancestors' among them. As an open cell
-    /// a version was taken of does, written nothing since, and a fork of the version that wrote
-    /// nothing: what a VM restored from a snapshot at the version may run on, its memory the
-    /// version's (TASK-194).
-    pub fn holds_what(&self, other: &OpenCell) -> Result<bool> {
-        self.check_live()?;
-        other.check_live()?;
-        let held = |local: &LocalCell<HostDir>| -> anyhow::Result<_> {
-            Ok((local.root()?, local.extents()?))
-        };
-        Ok(held(&self.local).map_err(errno)? == held(&other.local).map_err(errno)?)
-    }
-
-    /// Whether `self` still holds every extent `other` holds, at the same lengths (review 423
-    /// #2629): required before an O(1) equal-`Ref` subtree comparison may skip reading leaf
-    /// extents in `self`.
-    pub fn holds_extents_of(&self, other: &OpenCell) -> Result<bool> {
-        self.check_live()?;
-        other.check_live()?;
-        let mine: std::collections::HashSet<(ExtentId, u64)> =
-            self.local.extents().map_err(errno)?.into_iter().collect();
-        let theirs = other.local.extents().map_err(errno)?;
-        Ok(theirs.iter().all(|entry| mine.contains(entry)))
-    }
-
-    /// Check every inherited extent before skipping an equal disk subtree.
-    pub fn matches_version(
-        &self,
-        version: &crate::read_only::VersionReader,
-        exact: bool,
-    ) -> Result<bool> {
-        self.check_live()?;
-        version.check_live()?;
-        let mine: std::collections::HashSet<_> =
-            self.local.extents().map_err(errno)?.into_iter().collect();
-        if exact && (mine.len() != version.extents().len() || self.root()? != version.root()?) {
-            return Ok(false);
-        }
-        Ok(version.extents().all(|entry| mine.contains(&entry)))
-    }
-
-    /// Whether nothing is open: nothing changed since the last commit, no extent written nor a free
-    /// uncommitted, which a fork of the open cell as of that commit would not hold; as with its
-    /// guest's filesystem frozen, a version a snapshot of its VM is taken at (board 14745).
-    pub fn is_quiescent(&self) -> Result<bool> {
-        // cladefs: not, as far as anyone knows, once a panic went through it (`crate::halt`).
-        self.check_live()?;
-        self.local.at_rest().map_err(errno)
-    }
-
     /// The sealed `extent`, of `len` bytes, in the cache: read from this open cell if no other open
     /// cell has it cached.
     async fn cached(&self, extent: ExtentId, len: u64) -> Result<Arc<CachedExtent>> {
         self.arenas.cached(&self.local, self.fetcher(), extent, len).await
-    }
-
-    /// cladefs: makes the cell public, and those it inherited from (TASK-43): a base,
-    /// which every tenant forks, whose extents' pages, and its ancestors', are of the default
-    /// arena of physical memory, which every tenant's VM processes hold read-only.
-    /// Open cells opened since take it so; a tenant opens no public open cell itself, only forks of
-    /// it.
-    pub fn make_public(&self) -> Result<()> {
-        let admitted = self.admit(Changing::Cell)?;
-        cell_dir::mark_public_on(self.host.local(), admitted.local().dir().path(), &self.ancestry())
-    }
-
-    /// cladefs: the cell, and those it inherited from, nearest first.
-    pub fn ancestry(&self) -> Vec<u64> {
-        let inherited = self.forked_from.iter().map(|(cell, _)| *cell);
-        std::iter::once(self.cell().id).chain(inherited).collect()
-    }
-
-    /// cladefs: whether the cell is public ([`OpenCell::make_public`]).
-    pub fn is_public(&self) -> bool {
-        self.arenas.public.contains(&self.cell().id)
     }
 
     /// cladefs: the arena of physical memory its own extents' pages are of

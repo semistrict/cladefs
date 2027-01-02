@@ -10,7 +10,6 @@
 use crate::cell::{LocalCell, UNMADE};
 use crate::dir::{Dir, HostDir};
 use crate::layout::{CellFile, DESCRIPTION, Description};
-use crate::unuploaded::{SeenTo, Unattended};
 use anyhow::{Context as _, Error};
 use bucket_cell::cell::Kind;
 use extent_frame::segment::CellId;
@@ -531,21 +530,11 @@ impl Host {
         self.unuploaded.all()
     }
 
-    /// cladefs: counts `cell`, in the directory at `cell_dir`, among [`Host::unuploaded`]: a
-    /// directory this host has from before, or got from another, whose bucket may lack what it
-    /// holds, and which nobody has open.
-    pub fn count_unattended(&self, cell_dir: &Path, cell: CellId) {
-        self.count(cell_dir, cell, SeenTo::Nobody);
-    }
-
-    /// cladefs: as [`Host::count_unattended`], of a cell a hand-over has: one it was closed for, or
-    /// one whose move here may land from now on, whether or not this host hears that it did.
+    /// cladefs: counts `cell`, in the directory at `cell_dir`, which a hand-over has, among
+    /// [`Host::unuploaded`]: one it was closed for, or one whose move here may land from now on,
+    /// whether or not this host hears that it did.
     pub fn count_handing_over(&self, cell_dir: &Path, cell: CellId) {
-        self.count(cell_dir, cell, SeenTo::HandOver);
-    }
-
-    fn count(&self, cell_dir: &Path, cell: CellId, by: SeenTo) {
-        self.unuploaded.set(&crate::deferral::key(cell_dir), cell, by);
+        self.unuploaded.set(&crate::deferral::key(cell_dir), cell, false);
     }
 
     /// cladefs: the cell in the directory at `cell_dir`, looked at while nobody had it open, has no
@@ -554,20 +543,10 @@ impl Host {
         self.unuploaded.remove_closed(&crate::deferral::key(cell_dir));
     }
 
-    /// cladefs: those of [`Host::unuploaded`] whose uploaders don't run, by their directories.
-    pub fn unattended(&self) -> Vec<(PathBuf, Unattended)> {
-        self.unuploaded.unattended()
-    }
-
-    /// cladefs: the one of [`Host::unattended`] in the directory `dir`, as that names it.
-    pub fn unattended_at(&self, dir: &Path) -> Option<Unattended> {
-        self.unuploaded.unattended_at(dir)
-    }
-
-    /// cladefs: the directories of the cells that came to be among [`Host::unattended`] since this
-    /// last returned, or changed there, once there is any: for the one task that sees to them.
-    pub async fn left_unattended(&self) -> std::collections::BTreeSet<PathBuf> {
-        self.unuploaded.told().await
+    /// cladefs: the cell in the directory at `cell_dir`, if it is one of [`Host::unuploaded`] whose
+    /// uploader doesn't run.
+    pub fn unattended_at(&self, cell_dir: &Path) -> Option<CellId> {
+        self.unuploaded.unattended_at(&crate::deferral::key(cell_dir))
     }
 
     /// cladefs: the commits the cell in the directory at `cell_dir` had answered for and closed
@@ -3542,7 +3521,7 @@ mod removing_tests {
             let cell_dir = pool.join("cell");
             std::fs::create_dir_all(&cell_dir).unwrap();
             let cell = CellId { tenant: 0, id: 1 };
-            host.count_unattended(&cell_dir, cell);
+            host.count_handing_over(&cell_dir, cell);
             let case = format!("{says:?}");
             let removed = removing_dir_on(&host, &cell_dir, || {
                 if went {

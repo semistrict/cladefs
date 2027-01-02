@@ -211,7 +211,7 @@ pub mod state_slot {
     pub const STATE_SLOTS: usize = 32;
     /// Daemon lifecycle / drain phase (`serving`, `draining`, `closing_connections`, ...).
     pub const DAEMON: usize = 0;
-    /// Unattended background upload / fencing phase.
+    /// Uploading the rest of a cell no VM has, to close it.
     pub const UNATTENDED_UPLOAD: usize = 1;
     /// Peer WAL replication / handoff / failover phase.
     pub const PEER_WAL: usize = 2;

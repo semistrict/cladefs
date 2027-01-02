@@ -46,7 +46,6 @@
 
 use crate::cell::{is_eio_io, is_transient_io};
 use crate::takings::Kept;
-use crate::unuploaded::SeenTo;
 use crate::{Dir, DirHold, HeldParts, LocalCell, Opening, Recovering, relocations};
 use bucket_cell::cache::Cache;
 use bucket_cell::fetch::Budget;
@@ -398,15 +397,14 @@ pub struct Uploader<D: Dir> {
     shared: Arc<Shared<D>>,
     /// The bucket the cell is kept in.
     bucket: Arc<ObjectBucket>,
-    /// Says the uploader stopped, once it has: taken by [`Uploader::close`], or its drop, which
-    /// wait for it.
-    stopped: Option<Arc<Stopped>>,
+    /// Says the uploader stopped, once it has: [`Uploader::stop`], and its drop, wait for it.
+    stopped: Arc<Stopped>,
     /// cladefs: the incarnation of the host it runs on: one gone since, killed, waits for
     /// nothing as it drops (board 14567).
     incarnation: node_local::Incarnation,
-    /// The cell directory, held taken for this process until the uploader stopped, last of its
-    /// fields to go (TASK-129).
-    _dir: DirHold<D>,
+    /// The cell directory, held taken for this process until the uploader stopped
+    /// ([`Uploader::stop`]), or, dropped, last of its fields to go (TASK-129).
+    dir: Mutex<Option<DirHold<D>>>,
 }
 
 pub(crate) struct Shared<D: Dir, B: bucket_cell::Bucket = ObjectBucket> {
@@ -416,8 +414,6 @@ pub(crate) struct Shared<D: Dir, B: bucket_cell::Bucket = ObjectBucket> {
     cell: std::sync::OnceLock<Arc<LocalCell<D>>>,
     /// The cell's writer, once it took the cell, and as it takes it again (TASK-204).
     writer: Mutex<Option<Arc<Writer<B>>>>,
-    /// The fencing token its writers take the cell's head with, once one did.
-    token: std::sync::OnceLock<u64>,
     /// cladefs: the version the cell is at, if it is one (TASK-476).
     at_version: std::sync::OnceLock<Arc<AtVersion>>,
     /// Newly acquired `ReaderPin` held across `states::trusted_waiting` in [`Shared::version`] so
@@ -633,20 +629,6 @@ struct WholeLog {
     epoch: u64,
 }
 
-/// How much work a closing uploader may leave to its successor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CloseRequest {
-    /// The next writer can replay the local log.
-    Reopen,
-    /// Deletion can be cancelled. Finish uploading commits even if nobody reopens.
-    Delete,
-    /// The hand-over the cell is closed for takes the local log along.
-    HandOver,
-    /// The daemon wants the cell to itself, to place or to move it on: a guest's writer leaves as
-    /// it would with nobody waiting, and what uploads for no guest steps aside.
-    StepAside,
-}
-
 /// What the uploader does on its cell's disk, which may refuse it for a while.
 #[derive(Clone, Copy, Debug)]
 enum Step {
@@ -712,9 +694,6 @@ struct Progress {
     /// Whether, stopping, it stops at once: uploading nothing more, its uploads in flight given up
     /// on, no checkpoint written ([`Uploader::cut_short`]).
     cut: bool,
-    /// Whether what it leaves not uploaded is a hand-over's to see to ([`CloseRequest::HandOver`]).
-    handed_over: bool,
-    skip_close_checkpoint: bool,
     /// The writer's taking of the cell's head, once it took it.
     taking: Option<Taking>,
     /// The epoch of the cell's last commit the bucket held as its writer took it.
@@ -750,8 +729,8 @@ impl Versions {
 /// and when.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Taking {
-    /// The fencing token it was taken with: the epoch of its cell's taking by this placement
-    /// (`bucket_cell::cell::Held::epoch`, TASK-364).
+    /// The fencing token it was taken with, or placed at since ([`Uploader::place`]): the epoch of
+    /// its cell's taking by this placement (`bucket_cell::cell::Held::epoch`, TASK-364).
     pub token: u64,
     /// Its epoch: one more than the taking's before.
     pub epoch: u64,
@@ -826,6 +805,11 @@ impl<D: Dir> Uploader<D> {
             shared.cell().settle_deferred().await.map_err(|err| Failure::Local(Arc::new(err)))?;
             uploaded.await
         }
+    }
+
+    /// Whether the bucket acknowledged the commits up to `epoch`, asking for nothing.
+    pub fn has_uploaded(&self, epoch: u64) -> bool {
+        self.shared.progress().head_acknowledged >= epoch
     }
 
     /// Synchronously clears `<C>head.wal_peer = None` and drops the backup peer after an explicit
@@ -1033,6 +1017,27 @@ impl<D: Dir> Uploader<D> {
         Ok(())
     }
 
+    /// cladefs: the cell's head says that the cell is at the placement whose fencing token is
+    /// `token`, unless at a later one, once this returns: its writer writes on, and nothing of an
+    /// earlier placement takes the cell from it ([`Writer::raise_token`]). Fails with no writer, of
+    /// a version's or a cell at a version.
+    pub async fn place(&self, token: u64) -> Result<(), Failure> {
+        let writer = self.shared.writer_or_failed()?.ok_or_else(|| Failure::msg("no writer"))?;
+        writer.raise_token(token).await?;
+        if let Some(taking) = &mut self.shared.progress().taking {
+            taking.token = taking.token.max(token);
+        }
+        Ok(())
+    }
+
+    /// Ends the cell in object storage ([`delete_cell`]), at the placement its writer holds it at:
+    /// the writer finds it so at its next write there, and uploads nothing more. Does nothing for a
+    /// cell at a version, which another's head names.
+    pub async fn delete(&self) -> Result<(), Failure> {
+        let Some(taking) = self.shared.progress().taking else { return Ok(()) };
+        delete_cell(&*self.bucket, self.cell().cell(), taking.token).await
+    }
+
     /// cladefs: active storage format ratchet version known to this uploader's writer for the
     /// cell's owning bucket, if this uploader holds a writer (doc-28, board 15200).
     pub fn storage(&self) -> Option<u32> {
@@ -1223,28 +1228,9 @@ impl<D: Dir> Uploader<D> {
     /// are given up on, as a crashed host's are, landing or not, and its writer writes no
     /// checkpoint. Its uploader gone, it does nothing. Stopping as dropping it does otherwise, it
     /// uploads all its cell made durable first, which takes as long as the bucket takes.
-    pub fn cut_short(&self) -> impl Fn() + Send + Sync + 'static {
-        let hurry = self.hurry_close();
-        move || hurry(CloseRequest::Reopen)
-    }
-
-    /// Deletion needs no final checkpoint, but may still fail or lose its caller.
-    /// Only a reopening writer may interrupt the upload of durable commits.
-    pub fn hurry_close(&self) -> impl Fn(CloseRequest) + Send + Sync + 'static {
-        let shared = Arc::downgrade(&self.shared);
-        move |request| {
-            let Some(shared) = shared.upgrade() else { return };
-            match request {
-                CloseRequest::Reopen => shared.progress().cut = true,
-                CloseRequest::Delete => shared.progress().skip_close_checkpoint = true,
-                CloseRequest::HandOver => {
-                    let mut progress = shared.progress();
-                    (progress.cut, progress.handed_over) = (true, true);
-                }
-                CloseRequest::StepAside => return,
-            }
-            shared.wake.notify_one();
-        }
+    pub fn cut_short(&self) {
+        self.shared.progress().cut = true;
+        self.shared.wake.notify_one();
     }
 }
 
@@ -1254,20 +1240,17 @@ impl<D: Dir> Uploader<D> {
     /// holding the cell open, which may be opened again at once (TASK-685.3). Holds no thread
     /// while it waits, as the daemon closes its cells: dropping it, unclosed, blocks, unless its
     /// task stopped already.
-    pub async fn close(mut self) {
-        self.shared.stop();
-        if let Some(stopped) = self.stopped.take() {
-            stopped.stopped().await;
-        }
+    pub async fn close(self) {
+        self.stop().await;
     }
 
-    /// cladefs: stops it, as [`Uploader::close`] does, and returns once it stopped, for an owner
-    /// that holds it shared: dropped after, it waits for nothing (board 5614).
+    /// cladefs: stops it, as [`Uploader::close`] does, and returns once it stopped, its cell's
+    /// directory let go, for an owner that holds it shared: dropped after, it waits for nothing
+    /// (board 5614).
     pub async fn stop(&self) {
         self.shared.stop();
-        if let Some(stopped) = &self.stopped {
-            stopped.stopped().await;
-        }
+        self.stopped.stopped().await;
+        drop(self.dir.lock().unwrap().take());
     }
 }
 
@@ -1280,11 +1263,10 @@ impl<D: Dir> Drop for Uploader<D> {
         if self.incarnation.is_gone() {
             return;
         }
-        let Some(stopped) = self.stopped.take() else { return };
         // cladefs: dropped unclosed, its stop waited for here: at once, if its task stopped
         // already; or blocking the dropping thread, an outermost entry's, while its task stops
         // (board 2946).
-        let mut stopping = std::pin::pin!(stopped.stopped());
+        let mut stopping = std::pin::pin!(self.stopped.stopped());
         let waker = std::task::Waker::noop();
         if let Poll::Pending = stopping.as_mut().poll(&mut std::task::Context::from_waker(waker)) {
             crate::blocks!(
@@ -1518,7 +1500,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             host,
             cell: std::sync::OnceLock::new(),
             writer: Default::default(),
-            token: Default::default(),
             at_version: Default::default(),
             pending_version_pin: Mutex::default(),
             version_hold: Mutex::default(),
@@ -1961,16 +1942,15 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
 
     /// cladefs: strikes its cell off its host's not uploaded as it stops, however it stopped, if the
     /// bucket has every commit of the cell's, or what it lacks is the cell's no more: another
-    /// writer took the cell, or it was deleted. Else it is left to the hand-over it was closed for,
-    /// or to nobody. Before its cell is let go, which the next opening of it waits for, and counts
-    /// it anew.
+    /// writer took the cell, or it was deleted. Before its cell is let go, which the next opening of it
+    /// waits for, and counts it anew.
     fn account(&self) {
         let Some((host, dir)) = self.on_host() else { return };
         // Note: `Error::Fenced` is intentionally excluded here because an online storage sweep's
         // synthetic freeze bumps `epoch` while preserving `copy`: leaving the directory on
-        // `host.unuploaded` lets `cladefsd::unattended` re-read `<C>head` via `copies::naming`,
-        // upload any un-uploaded commits if `copy` still names this directory, or strike it off
-        // immediately if another host took it (review #2017 #7818).
+        // `host.unuploaded` lets the daemon open the cell again, if `copy` still names this
+        // directory, and upload its un-uploaded commits, or strike it off immediately if another host
+        // took it (review #2017 #7818).
         let gone = matches!(
             self.failed(),
             Some(Failure::Bucket(
@@ -1987,8 +1967,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             host.unuploaded.remove(dir);
             return;
         }
-        let handed_over = self.progress().handed_over;
-        host.unuploaded.leave(dir, if handed_over { SeenTo::HandOver } else { SeenTo::Nobody });
+        host.unuploaded.leave(dir);
     }
 
     /// Publishes a terminal failure to progress waiters and aborts any child tasks if the uploader
@@ -2136,7 +2115,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 }
                 // cladefs: before its opener has the cell, and commits.
                 if let (Some(_), Some((host, dir))) = (&writer, self.on_host()) {
-                    host.unuploaded.set(dir, self.cell().description().cell, SeenTo::Uploader);
+                    host.unuploaded.set(dir, self.cell().description().cell, true);
                 }
                 // cladefs: its opener gone, as an opening's future dropped, nothing waits for the
                 // cell: it stops, as it would were it dropped (TASK-685.3). Stop any background
@@ -2621,11 +2600,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let reopenable = segments == 0 && checkpointed == 0 && checkpoint_handoff_safe;
         if open_host_cleared
             && let Some(host) = &self.host
-            && let Some(&token) = self.token.get()
             && let Some(held) = writer.held_for_handoff().await
         {
             let of = (writer.cell(), self.cell().bucket());
-            host.takings.keep(of, token, Kept::of(held, reopenable));
+            host.takings.keep(of, held.head.token, Kept::of(held, reopenable));
         }
         self.fail(writer, Failure::msg("the uploader stopped"));
     }
@@ -3266,7 +3244,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // urgent/interval/shutdown close rotates a segment (review 255 #1388/#1391).
         self.cell().wake_on_segment_written(self.segment_ready.clone());
         self.hold_ring(&keys);
-        self.token.set(placement).expect("an uploader's writers take one placement's token");
         self.took(&writer, placement);
         Ok(writer)
     }
@@ -3304,8 +3281,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     /// Detaches `<C>head.wal_peer = None` and drops the backup peer on clean shutdown, unless the
     /// uploader is cut short ([`Uploader::cut_short`]), so a stalled detach PUT during a bucket
     /// outage never blocks a foreground VM waiting to reopen the cell (review #1651 #6781).
-    /// Unlike [`Self::checkpoint_unless_cut`], `CloseRequest::Delete` (`skip_close_checkpoint`)
-    /// still finishes detaching.
     async fn detach_wal_unless_cut(
         &self,
         writer: &Writer<B>,
@@ -3380,18 +3355,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         loop {
             let mut woken = std::pin::pin!(self.wake.notified());
             woken.as_mut().enable();
-            let (cut, skip) = {
-                let progress = self.progress();
-                (progress.cut, progress.skip_close_checkpoint)
-            };
-            if cut {
+            if self.progress().cut {
                 if let Some(host) = &self.host {
                     host.note_uncertain_head_write(writer.cell());
                 }
                 return Err(());
-            }
-            if skip {
-                return Ok(false);
             }
             match futures::future::select(checkpointing.as_mut(), woken).await {
                 futures::future::Either::Left((done, _)) => match done {

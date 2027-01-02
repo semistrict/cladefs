@@ -498,18 +498,18 @@ pub(crate) async fn peek_ephemeral_child(path: &Path) -> Result<Option<CellId>, 
     .await
 }
 
-/// Holds the cell at `path` to remove its directory: all there is of the cell, if `whole`, a cell
-/// deleted or one this host alone has, whose last commits a close needn't make local then.
+/// Holds the cell at `path` to remove its directory: with the cell itself, if `whole`, a cell
+/// deleted or one this host alone has, which is ended in its bucket first if it is in memory, and
+/// whose commits need go nowhere then; or, all it has uploaded, its copy here alone.
 pub(super) async fn hold_for_removal(
     daemon: &Arc<Daemon>,
     path: &Path,
     whole: bool,
-) -> Result<AloneHold, Errno> {
-    if !whole {
-        return hold_alone_within(daemon, path, CLOSE_WAIT).await;
+) -> Result<AloneHold, CellError> {
+    match whole {
+        true => hold_given_up(daemon, path, true).await,
+        false => Ok(hold_alone_within(daemon, path, CLOSE_WAIT).await?),
     }
-    let hold = daemon.table.hold_for_delete(&cell_dir_key(path), CLOSE_WAIT).await?;
-    close_kept_for_caller(daemon, hold).await?.alone(CLOSE_WAIT).await
 }
 
 /// Deletes the cell at `path` on `daemon`, and its branch in its bucket when `delete_bucket` is
@@ -550,7 +550,7 @@ pub(super) async fn delete_alone(
         let whole = delete_bucket || child.is_some();
         let held = match hold_for_removal(daemon, &path, whole).await {
             Ok(held) => held,
-            Err(errno) => return failed(errno.into()),
+            Err(err) => return failed(err),
         };
         match peek_ephemeral_child(&path).await {
             Ok(again) if again == child => break (child, taking, held),
@@ -696,7 +696,7 @@ async fn torn_unmade_removed(
     if !torn().await? {
         return Ok(false);
     }
-    let _held = hold_for_removal(daemon, path, delete_bucket).await?;
+    let _held = hold_for_removal(daemon, path, delete_bucket).await.map_err(|err| err.errno)?;
     // Made anew, or cleared, before it was held.
     if !torn().await? {
         return Ok(false);

@@ -113,40 +113,6 @@ impl<K: Kms> World<K> {
     }
 }
 
-/// A deletion may disappear before acquiring the writer hold. Even without a
-/// checkpoint, another host must be able to recover every commit from the bucket.
-#[tokio::test(flavor = "multi_thread")]
-async fn cancelled_deletion_preserves_close_upload() {
-    let world = World::new();
-    for (cell, deleting) in [(test_cell(7), false), (test_cell(8), true)] {
-        let options = Options {
-            interval: Duration::from_secs(3600),
-            upload_closed: false,
-            checkpoint_every: 100,
-            checkpoint_min_on_close: 1,
-            ..Options::default()
-        };
-        let (open_cell, uploader) =
-            open_with(&world, &world.host(5), &made(cell), options).await.unwrap();
-        let extent = ExtentId::new(cell.id, 1);
-        let data = noise(1, 4096);
-        open_cell.write(extent, 0, &data).await.unwrap();
-        open_cell.commit(None).await.unwrap();
-        if deleting {
-            uploader.hurry_close()(CloseRequest::Delete);
-        }
-        uploader.close().await;
-        drop(open_cell);
-        let head = world.head(cell).await;
-        // Recovery walks past the last published state (doc-33). Its end alone
-        // cannot tell us whether the last segment made it to the bucket.
-        assert_eq!(head.checkpoint.is_some(), !deleting);
-        let next = world.host(6);
-        let (reopened, _remote) = open_on(&world, &next, &made(cell)).await.unwrap();
-        assert_eq!(read(&world, &next, &reopened, extent, data.len()).await, Ok(data));
-    }
-}
-
 /// A cell directory, made, of `cell`, of a cell several of these tests' cells share: none
 /// is the cell (doc-20), so that each opens.
 fn made(cell: CellId) -> MemDir {
@@ -377,7 +343,7 @@ async fn encrypted_cells_raw_files_and_logs_hold_no_plaintext() {
     let clear: BTreeSet<&str> = on_disk.clear.iter().map(|file| file.what).collect();
     let expected = BTreeSet::from(["a framed extent", "a framed segment", "a segment's log"]);
     assert_eq!(clear, expected, "{on_disk:?}");
-    uploader.cut_short()();
+    uploader.cut_short();
     assert_eq!(crate::on_disk(&MemDir::new()).unwrap(), None, "no cell");
 }
 
@@ -434,7 +400,7 @@ async fn encrypted_cells_hold_parts_packed_ahead_and_encrypt_them_framing() {
             assert!(buf == data, "{extent:?} read back");
             assert_eq!(clear_files(&dir, &data), Vec::<String>::new(), "{extent:?}");
         }
-        uploader.cut_short()();
+        uploader.cut_short();
     }
 }
 
@@ -543,7 +509,7 @@ async fn encrypted_cells_frame_in_place_writing_what_clear_cells_write() {
                 assert!(fetched == data(sequence), "{extent:?} fetched");
             }
         }
-        uploader.cut_short()();
+        uploader.cut_short();
     }
 }
 
@@ -595,7 +561,7 @@ async fn segments_framed_in_place_encrypted_recover_from_crashes() {
     drop((framing, durable, go));
     open_cell.wait_framed().await.unwrap();
     let whole = dir.crash(0);
-    remote.cut_short()();
+    remote.cut_short();
     drop(open_cell);
 
     for (seed, crashed) in torn.iter().enumerate() {
@@ -610,7 +576,7 @@ async fn segments_framed_in_place_encrypted_recover_from_crashes() {
         let segments: Vec<String> =
             files_of(crashed, "segments/").into_iter().map(|(path, _)| path).collect();
         assert!(segments.iter().all(|path| path.contains("framing")), "seed {seed}: {segments:?}");
-        remote.cut_short()();
+        remote.cut_short();
     }
     let crashed = &torn[0];
     let mut attempts = 0;
@@ -621,14 +587,14 @@ async fn segments_framed_in_place_encrypted_recover_from_crashes() {
         assert_eq!(clear_files(&attempt, &data), Vec::<String>::new(), "budget {attempts}");
         match opened.await {
             Ok(opened) if !attempt.has_failed() => break opened,
-            Ok((_, remote)) => remote.cut_short()(),
+            Ok((_, remote)) => remote.cut_short(),
             Err(_) => {}
         }
         attempts += 1;
     };
     assert!(attempts > 10, "the opening took {attempts} operations");
     assert_eq!(read(&world, &host, &open_cell, extent, data.len()).await, Ok(data.clone()));
-    remote.cut_short()();
+    remote.cut_short();
     drop(open_cell);
 
     // Durable: read from its framed file, framed in place.
@@ -638,7 +604,7 @@ async fn segments_framed_in_place_encrypted_recover_from_crashes() {
     let (open_cell, remote) = open_with(&world, &host, &whole, quiet).await.unwrap();
     assert_eq!(read(&world, &host, &open_cell, extent, data.len()).await, Ok(data.clone()));
     assert_eq!(clear_files(&whole, &data), Vec::<String>::new());
-    remote.cut_short()();
+    remote.cut_short();
 }
 
 /// A host of placement `token` as [`World::host`] makes one, but its KMS the one `url` names, as
@@ -848,7 +814,7 @@ async fn sector_in_place_compressible_single_segment_repacks_compressed_on_uploa
     assert!(local_sectors >= 2, "expected >= 2 local Encryption::Sectors segments: {local_segs:?}");
 
     // Crash/reboot so recovery has no in-memory state from before the crash, then upload.
-    uploader.cut_short()();
+    uploader.cut_short();
     drop(open_cell);
     let crashed = dir.crash(0);
     let host2 = world.host(6);
@@ -889,7 +855,7 @@ async fn sector_in_place_compressible_single_segment_repacks_compressed_on_uploa
     );
     assert_eq!(fetched(&world, &host2.memory, ext_noise, &noise_loc).await.unwrap(), noise_data);
 
-    uploader2.cut_short()();
+    uploader2.cut_short();
 }
 
 /// Board 19224: on a healthy (`local_punch_enabled`) cell with open upload slots, closing
@@ -976,5 +942,5 @@ async fn healthy_uploads_do_not_spuriously_disable_compression() {
         total_s3 < (64 << 10),
         "4 x 256 KiB compressible segments must upload < 64 KiB total, got {total_s3}"
     );
-    uploader.cut_short()();
+    uploader.cut_short();
 }

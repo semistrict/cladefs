@@ -19,14 +19,12 @@
 //!    decided, as a cell's copy does, gives up likewise ([`or_started`]); its FUSE disk files' images are committed and let go of, their
 //!    requests failing from then on, their mount detached, lazily if something has it open
 //!    (`crate::fuse`, board 16153); and every VM process's connection is closed, its VM told its daemon went, as at any daemon's
-//!    exit (`CladefsdLost`), its requests received served, its commits made durable and uploaded,
-//!    the open segment's too, which a cell closed leaves for the next to open it, and its cell
-//!    closed, as a connection whose VM process goes closes it.
+//!    exit (`CladefsdLost`), its requests received served, and its cell let go, as a connection
+//!    whose VM process goes lets it go.
 //! 3. It waits for the connections to be gone and the control API's calls in flight to be done
-//!    ([`Work`]); closes the versions it keeps open for forks; waits for every cell's uploader
-//!    to have uploaded what its cell made durable, and stopped, as each does as its cell closes
-//!    ([`crate::bucket::uploaders`]); and uploads what cells that nobody has open have here alone
-//!    too, as those a hand-over just brought ([`crate::unattended`]).
+//!    ([`Work`]); has what hand-overs closed or brought settled ([`crate::copies::settle_all`]);
+//!    and waits for every cell in memory to be uploaded, the open segment's commits too, and closed
+//!    (`crate::cells::live`), and its uploader to have stopped ([`crate::bucket::uploaders`]).
 //! 4. Beside that, and never before it, it waits for the Peer WAL replicas it holds of other hosts'
 //!    cells to go: told as the drain began, their writers hand off to another peer, and those of
 //!    writers lost are drained here (`crate::peer_wal`). Its peer service answers Peer WAL calls
@@ -381,24 +379,22 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
     }
 }
 
-/// Returns once `daemon` has let go of every cell it has open, and every cell with commits the
-/// bucket lacks — open or closed, or moved in — has been uploaded and its uploader
-/// stopped: whether it could tell. A peer's call still running may open another after.
-async fn cells_uploaded(daemon: &Arc<Daemon>, final_pass: bool) -> bool {
+/// Returns once nobody has a cell of `daemon`'s, and each with commits that the bucket may lack, in
+/// memory or as a hand-over closed or brought it, has been uploaded, and closed: whether it could
+/// tell. A peer's call still running may bring another after, unless it is the `last` pass, which
+/// closes what is left in memory too.
+async fn cells_uploaded(daemon: &Arc<Daemon>, last: bool) -> bool {
     daemon.connections_work.done().await;
     daemon.embedded_work.done().await;
     daemon.calls_work.done().await;
-    crate::cells::close_all_kept(daemon).await;
     daemon.cleanup_work.done().await;
-    let mut uploaders = cladefs_core::bucket::uploaders_on(&daemon.host);
-    // Those of the cells closed until now first, as what one leaves undone nobody sees to.
-    let uploaded = uploaders.wait_for(|uploading| *uploading == 0).await.is_ok();
-    if final_pass {
-        crate::unattended::finish(daemon).await;
-    } else {
-        crate::unattended::flush(daemon).await;
+    crate::copies::settle_all(daemon, last).await;
+    daemon.closing_work.done().await;
+    if last {
+        crate::cells::close_all(daemon).await;
     }
-    uploaded && uploaders.wait_for(|left| *left == 0).await.is_ok()
+    let mut uploaders = cladefs_core::bucket::uploaders_on(&daemon.host);
+    uploaders.wait_for(|left| *left == 0).await.is_ok()
 }
 
 /// Returns once `daemon` holds no Peer WAL replica, and has stopped its peer service, after that,

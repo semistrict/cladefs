@@ -73,6 +73,9 @@ mod linux_main {
     const DEFAULT_FDISK_CAPACITY: u64 = 256 * 1024;
     const MAX_FDISK_CAPACITY: u64 = 4 * 1024 * 1024;
     const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_millis(2500);
+    /// How long a cell no VM has is given to leave its daemon's memory: one just made waits there
+    /// for its VM for a minute, and uploads take their time.
+    const LEFT_MEMORY_WITHIN: Duration = Duration::from_secs(5);
     const CLADEFSD_LOG_PATH: &str = "/tmp/logs/cladefsd.log";
 
     // =========================================================================
@@ -2060,38 +2063,58 @@ mod linux_main {
         Ok((info, manifest))
     }
 
-    async fn reopen_cell_fresh(
+    /// Waits for the cell, which no VM has, to leave the daemon's memory, as it does once it is
+    /// uploaded: whoever opens it then has it as the bucket's head says. A transient failure if it
+    /// stays, as with the bucket out of reach. An ephemeral one, which has no head, always does.
+    async fn left_memory(
         state: &AgentState,
-        key: (u64, u64),
-        client: Option<Arc<CellClient>>,
-        keep_open: bool,
+        (tenant, cell): (u64, u64),
+        op: &str,
+    ) -> std::result::Result<(), Value> {
+        let deadline = Instant::now() + LEFT_MEMORY_WITHIN;
+        loop {
+            let mut control = state.control_client().await.map_err(transient_reply)?;
+            let listing = control.list_cells(proto::ListCellsRequest {});
+            match tokio::time::timeout(DEFAULT_RPC_TIMEOUT, listing).await {
+                Ok(Ok(listed)) => {
+                    let cells = listed.into_inner().stores;
+                    let here = cells.iter().find(|one| (one.tenant, one.cell) == (tenant, cell));
+                    if here.and_then(|one| one.stat.as_ref()).is_none_or(|stat| stat.ephemeral) {
+                        return Ok(());
+                    }
+                }
+                Ok(Err(status)) => {
+                    if is_transport_status(&status) {
+                        state.invalidate_control().await;
+                    }
+                    return Err(classify_tonic_status("ListCells", &status));
+                }
+                Err(_elapsed) => {
+                    state.invalidate_control().await;
+                    return Err(transient_reply("ListCells timeout"));
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(transient_reply(format!("{op}: {tenant}/{cell} is in memory still")));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Opens the cell on a connection of its own.
+    async fn opened(
+        state: &AgentState,
+        (tenant, cell): (u64, u64),
         op: &str,
     ) -> std::result::Result<Arc<CellClient>, Value> {
-        let (tenant, cell) = key;
-        let cached = state.take_open_cell(key).await;
-        if cached.is_some() || client.is_some() {
-            // Closing all agent references drops the vms.sock connection so cladefsd closes the
-            // OpenCell before the fresh bucket-checked open below.
-            let _ = tokio::task::spawn_blocking(move || {
-                drop(cached);
-                drop(client);
-            })
-            .await;
-        }
         let vms_sock = state.vms_sock.clone();
         let cid = CellId { tenant, id: cell };
-        let reopened = tokio::task::spawn_blocking(move || {
+        let opened = tokio::task::spawn_blocking(move || {
             DaemonConnection::connect(&vms_sock)?.open_cell(cid)
         })
         .await;
-        match reopened {
-            Ok(Ok(fresh)) => {
-                let arc = Arc::new(fresh);
-                if keep_open {
-                    state.open_cells.lock().await.insert(key, Arc::clone(&arc));
-                }
-                Ok(arc)
-            }
+        match opened {
+            Ok(Ok(client)) => Ok(Arc::new(client)),
             Ok(Err(err)) if matches!(err.errno(), Some(Errno::ESTALE | Errno::ENOENT)) => {
                 let errno_name = err.errno().and_then(Errno::name).unwrap_or("ESTALE");
                 Err(json!({
@@ -2105,6 +2128,28 @@ mod linux_main {
             Ok(Err(err)) => Err(classify_cladefs_error(&format!("{op}.reopen"), &err)),
             Err(e) => Err(transient_reply(format!("{op}.reopen join: {e}"))),
         }
+    }
+
+    /// Opens the cell anew, as the bucket's head says ([`left_memory`]), `client` and any other
+    /// connection of the agent's to it closed.
+    async fn reopen_cell_fresh(
+        state: &AgentState,
+        key: (u64, u64),
+        client: Option<Arc<CellClient>>,
+        keep_open: bool,
+        op: &str,
+    ) -> std::result::Result<Arc<CellClient>, Value> {
+        // One just made waits in memory for its VM, which comes and goes here.
+        let came = opened(state, key, op).await?;
+        let cached = state.take_open_cell(key).await;
+        // Dropping the last reference to a client closes its connection, which may block.
+        let _ = tokio::task::spawn_blocking(move || drop((cached, client, came))).await;
+        left_memory(state, key, op).await?;
+        let fresh = opened(state, key, op).await?;
+        if keep_open {
+            state.open_cells.lock().await.insert(key, Arc::clone(&fresh));
+        }
+        Ok(fresh)
     }
 
     async fn op_verify_extents(state: &AgentState, req: &Value) -> Value {
@@ -2125,15 +2170,7 @@ mod linux_main {
         let _guard = io_lock.lock().await;
 
         let mut client = if force_reopen {
-            // Drop any cached handle, open once to consume any `Kept` handle parked by an earlier
-            // `CreateCell` (even if our cached entry was a dead connection from a previous daemon),
-            // and then close and reopen a second time so cladefsd is guaranteed to validate against
-            // the authoritative bucket head.
-            let first = match reopen_cell_fresh(state, key, None, false, "VerifyExtents").await {
-                Ok(c) => c,
-                Err(v) => return v,
-            };
-            match reopen_cell_fresh(state, key, Some(first), keep_open, "VerifyExtents").await {
+            match reopen_cell_fresh(state, key, None, keep_open, "VerifyExtents").await {
                 Ok(c) => c,
                 Err(v) => return v,
             }
@@ -2149,9 +2186,9 @@ mod linux_main {
                 Err(v) => return v,
             };
 
-        // CladeFS reads on an already-open handle (or a parked `Kept` handle adopted from
-        // `CreateCell`) are purely local and do not re-read the bucket head: a host fenced by
-        // another owner legally serves its pre-fencing state until its next write or reopen.
+        // CladeFS reads of a cell in the daemon's memory are purely local and do not re-read the
+        // bucket head: a host fenced by another owner legally serves its pre-fencing state until
+        // its next upload, or until the cell leaves its memory.
         // Whenever an apparent size or commit regression is observed (and we haven't already
         // forced a bucket-checked reopen above), force a close and fresh bucket-checked reopen
         // before reporting `DATA_LOSS`. If reopening fails with `ESTALE` or `ENOENT`, this host

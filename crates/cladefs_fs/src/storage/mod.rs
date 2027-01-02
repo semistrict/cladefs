@@ -196,9 +196,7 @@ impl Storage {
                 cladefs_core::ArenaChoice::BypassCache,
             )
             .for_host();
-            let cell = Arc::new(
-                OpenCell::from_ephemeral_parts(&path, local, bucket, keys, opening).await?,
-            );
+            let cell = Arc::new(opening.opened_ephemeral(&path, local, bucket, keys).await?);
             Self::wrap_cell(path, cell, None).await
         })
         .await
@@ -280,7 +278,7 @@ impl Storage {
         let opening =
             Opening::keeping_on(host.clone(), keeping, cladefs_core::ArenaChoice::BypassCache)
                 .for_host();
-        let cell = Arc::new(OpenCell::new(&dir, opened, opening).await?);
+        let cell = Arc::new(opening.opened(&dir, opened).await?);
         Self::wrap_cell(dir, cell, collecting).await
     }
 

@@ -199,8 +199,9 @@ service Cladefsd {
   rpc ResizeCell(ResizeCellRequest) returns (ResizeCellResponse);
   // Places a cell at a placement whose fencing token, its boot ID, is `token`: its writer takes
   // its branch in object storage with that token from then on, which a later placement's exceeds,
-  // so that a placement cut off takes no branch back from the one after it. ESTALE, and nothing
-  // changed, if this host has the cell by a later placement.
+  // so that a placement cut off takes no branch back from the one after it. A cell in the daemon's
+  // memory stays there as it is, with the commits its bucket lacks. ESTALE, and nothing changed, if
+  // this host has the cell by a later placement.
   rpc PlaceCell(PlaceCellRequest) returns (PlaceCellResponse);
   // Makes a cell a public base, and the branches it inherited from: their pages are cached once,
   // in memory every tenant's VM processes map read-only, and shared by every tenant's forks.
@@ -226,15 +227,15 @@ service Cladefsd {
   // Returns once every commit of a cell, as of the call, is uploaded: in the daemon's bucket,
   // as before a clean stop.
   rpc SyncCell(SyncCellRequest) returns (SyncCellResponse);
-  // What a cell is, and holds. Of a cell a VM process has open, as it has it, at no cost however
-  // many extents it holds; of one none has, the daemon opens it to say, as a VM's would, taking its
-  // branch's head, and closes it again: time, and memory till then, as its extents (TASK-454).
+  // What a cell is, and holds. Of a cell in the daemon's memory, as it is there, at no cost however
+  // many extents it holds; of another, as its directory and its branch's head say, which the daemon
+  // doesn't take: time, and memory till then, as its extents (TASK-454).
   rpc StatCell(StatCellRequest) returns (StatCellResponse);
   // Reports the local disk governor's charge without opening the cell, recovering its
   // log or contacting the bucket. A directory not yet counted is inventoried once.
   rpc GetCellDiskUsage(GetCellDiskUsageRequest) returns (GetCellDiskUsageResponse);
-  // Lists the cells the daemon serves: those VM processes write, and those it has open for its own
-  // work, with what StatCell says of each (TASK-50.5).
+  // Lists the cells in the daemon's memory: those VM processes write, those it works on itself, and
+  // those with commits left to upload, with what StatCell says of each (TASK-50.5).
   rpc ListCells(ListCellsRequest) returns (ListCellsResponse);
   // What the daemon did since it started: counters, which only grow.
   rpc GetCounters(GetCountersRequest) returns (GetCountersResponse);
@@ -1114,8 +1115,8 @@ message StatCellResponse {
   uint64 inherited = 8;
   // The commit number of its latest commit.
   uint64 committed = 9;
-  // Whether its commits upload to the daemon's bucket now: while a VM process has it open, as
-  // writer. If not, the fields below are zero (TASK-50.5).
+  // Whether its commits upload to the daemon's bucket now: while it is in the daemon's memory,
+  // unless it is an ephemeral one. If not, the fields below are zero (TASK-50.5).
   bool uploading = 10;
   // The fencing token of its writer's taking of its branch's head: this host's placement's.
   uint64 taken_token = 11;
