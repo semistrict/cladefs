@@ -10,7 +10,7 @@
 mod on_a_peer;
 
 use super::*;
-use crate::{BucketData, Described, Description, File, MemDir};
+use crate::{BucketData, Described, Description, MemDir};
 use bucket_cell::cell;
 use bucket_cell::fetch::{Fetcher, Limits, Memory, Priority};
 use bucket_cell::layout::{self, CellId, Head, Location, TEST_CELL, test_cell};

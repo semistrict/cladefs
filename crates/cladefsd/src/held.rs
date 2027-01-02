@@ -81,6 +81,10 @@ impl Daemon {
     pub fn held(&self) -> Held {
         let (mut cells, mut failed) = (BTreeMap::new(), BTreeMap::new());
         for (path, open) in self.table.cells() {
+            // What a hand-over left of a cell that came back since is in memory until it is swept.
+            if !crate::copies::is_the_cell(self, &path) && self.is_here_as_such(open.cell()) {
+                continue;
+            }
             match Self::cell_held(path, &open) {
                 Ok(cell) => drop(cells.insert(open.cell(), cell)),
                 Err(why) => drop(failed.insert(open.cell(), why)),
@@ -95,6 +99,12 @@ impl Daemon {
         // In order, as a test reads them: the simulation's runs the same, whatever a map's hasher.
         keks.sort_by_key(|&(cell, generation, _)| (cell, generation));
         Held { cells, failed, part_cache, part_cache_opened, keks, shredded_cells }
+    }
+
+    /// Whether `cell` is one of this host's, in a directory that no hand-over offered or brought.
+    fn is_here_as_such(&self, cell: CellId) -> bool {
+        let copies = self.disk_pool().map_or_else(Vec::new, |pool| pool.copies(cell));
+        copies.iter().any(|copy| copy.state == crate::disks::CopyState::Cell)
     }
 
     /// What it holds of `open`, the cell at `path`: why not, if the cell failed.

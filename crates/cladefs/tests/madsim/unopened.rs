@@ -7,7 +7,7 @@
 //! its cells goes with its daemon, so a drain that answers Ok says that every commit is in the
 //! bucket: each scene here drops the host then, and reads all that was answered on another.
 //!
-//! The bucket is out of reach as the last commits are made, and takes no cell's data from then on
+//! The bucket answers no write as the last commits are made, and takes no cell's data from then on
 //! until the cell moved, or its host is asked to upload it: so no host can have uploaded them before.
 
 use super::cold_base::wan_world;
@@ -154,9 +154,14 @@ impl Scene {
     }
 
     /// `count` cells of `level` the source made and a guest each writes: all in the bucket but their
-    /// last commits, made with the bucket out of reach, which it is still. A Wal cell's backup peer
+    /// last commits, made once `out` had it take none, which it does still. A Wal cell's backup peer
     /// has those.
-    async fn writing(&self, level: FsyncLevel, count: usize) -> Vec<(Written, Guest)> {
+    async fn writing(
+        &self,
+        level: FsyncLevel,
+        count: usize,
+        out: impl FnOnce(&Gate),
+    ) -> Vec<(Written, Guest)> {
         let mut writing = Vec::new();
         for _ in 0..count {
             let cell = made_cell(&self.manager, CellKind::Disk, level).await;
@@ -170,7 +175,7 @@ impl Scene {
             };
             writing.push(self.node(SOURCE).spawn(first).await.unwrap());
         }
-        self.gate.set(OUT);
+        out(&self.gate);
         let last = async move {
             for (written, guest) in &mut writing {
                 write(guest, written, 4).await;
@@ -181,16 +186,19 @@ impl Scene {
     }
 
     /// A cell of `level` whose VM went at the source, its last commits not uploaded, and the plan of
-    /// its move to [`target_of`] it, as its VM manager makes it. The bucket is within reach again, but takes no cell's
-    /// data until the cell arrived somewhere, or its host is to upload it ([`Self::may_upload`]).
+    /// its move to [`target_of`] it, as its VM manager makes it. The bucket answers again, but takes no
+    /// cell's data until the cell arrived somewhere, or its host is to upload it
+    /// ([`Self::may_upload`]).
     async fn closed(&self, level: FsyncLevel) -> (Written, CellHandover) {
-        let (written, guest) = self.writing(level, 1).await.remove(0);
+        // Unanswered, and not refused: a host writes one object at a time once a write failed, and would
+        // write no head then for as long as the bucket holds its data.
+        let unanswered = |gate: &Gate| gate.hold_writes(Some(|_| true));
+        let (written, guest) = self.writing(level, 1, unanswered).await.remove(0);
         let plan = self.quiesced(&written, guest).await;
         let plan = self.to(plan, target_of(&written)).await;
         let stat = self.stat(SOURCE, &written).await.expect("the source's cell");
         assert!(stat.uploaded < stat.committed, "the source uploaded all of it: {stat:?}");
         self.gate.hold_writes(Some(holds_data));
-        self.gate.set(Odds::NONE);
         (written, plan)
     }
 
@@ -447,7 +455,8 @@ of_each_level!(a_moved_cell_is_uploaded_unasked);
 #[madsim::test]
 async fn a_drain_amid_a_boot_leaves_no_commit() {
     let scene = Scene::new(3).await;
-    let (_cell, guest) = scene.writing(FsyncLevel::Ordered, 1).await.remove(0);
+    let (_cell, guest) =
+        scene.writing(FsyncLevel::Ordered, 1, |gate| gate.set(OUT)).await.remove(0);
     let node = scene.node(SOURCE).id();
     kill_down(node).await;
     drop(guest);
@@ -713,7 +722,7 @@ async fn a_read_only_disk_keeps_no_other_from_serving() {
     let scene = Scene::of(3, kept, world()).await;
     let broken = madsim::rand::random::<usize>() % 2;
     scene.makes_on(broken).await;
-    let (cell, guest) = scene.writing(FsyncLevel::Ordered, 1).await.remove(0);
+    let (cell, guest) = scene.writing(FsyncLevel::Ordered, 1, |gate| gate.set(OUT)).await.remove(0);
     scene.gate.set(Odds::NONE);
     scene.uploaded(SOURCE, &cell).await;
     let disk = scene.roots[0].join(format!("disk{broken}"));

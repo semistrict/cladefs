@@ -166,6 +166,16 @@ pub(super) fn take(d: &Daemon, cell: CellId, key: Key) -> Option<Scratch> {
     scratch.remove(&cell)
 }
 
+/// Ends the live copy of `cell` kept here between its rounds, whichever plan's, its [`target::taking`]
+/// held: whether there was one. Whoever waits for its directory with that held would wait for good
+/// otherwise, as all that lets go of the directory takes it first.
+pub(crate) async fn end_kept(d: &Daemon, cell: CellId) -> bool {
+    let kept = d.migrations.pre_copy.scratch.lock().unwrap().remove(&cell);
+    let Some(scratch) = kept else { return false };
+    discard(d, scratch).await;
+    true
+}
+
 async fn forget(d: &Daemon, cell: CellId, key: Key) {
     if let Some(scratch) = take(d, cell, key) {
         discard(d, scratch).await;

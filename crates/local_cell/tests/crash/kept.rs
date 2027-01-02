@@ -500,7 +500,10 @@ async fn crashed(
 
     let failed = dir.has_failed();
     dir.fail_after(None);
-    // As a host closes a cell.
+    // As a host closes a cell: its uploader uploads what is left first, or gives up on its bucket.
+    if rng.random_bool(0.5) {
+        uploader.cut_short();
+    }
     uploader.stop().await;
     let last = cell.last_commit().map_or(uploader.last_uploaded(), |last| last) as usize;
     let whole = cell.close_having(uploader.kept_through()).await;

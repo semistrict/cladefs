@@ -1392,6 +1392,44 @@ async fn live_rounds_reuse_disk_and_sqlite_without_owning_either() {
         .unwrap();
 }
 
+/// A cell is dropped from a host that has a live copy of it, kept for its next round: that goes, and
+/// waits for no one, nor does any later call about the cell there wait for it. A later round begins
+/// anew, and the cell stays where it is.
+#[madsim::test]
+async fn a_live_copy_goes_between_its_rounds_as_its_cell_is_dropped() {
+    use cladefs::cladefsd::control::proto::{AllowCellPreCopyRequest, PreCopyCellHandoverRequest};
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::peers(2));
+    let mgr = manager();
+    let cell = made_cell(&mgr, CellKind::Disk, FsyncLevel::Ordered).await;
+    let (sequence, _barrier) = paused_writer(&nodes[0], cell, cladefs::Commit::Ordered).await;
+    let target = nodes[1].id();
+    let copying = async move {
+        let plan = Some(placing_idle(83, cell, (10, 12)));
+        let allow = AllowCellPreCopyRequest { plan: plan.clone() };
+        connect(1).await.allow_cell_pre_copy(allow).await.unwrap();
+        let once = PreCopyCellHandoverRequest {
+            plan,
+            peer: peer(1).to_string(),
+            max_rounds: 1,
+            stop_below_bytes: 0,
+        };
+        let staged = || daemon_on(target).unwrap().staged().len();
+        for _ in 0..2 {
+            connect(2).await.pre_copy_cell_handover(once.clone()).await.unwrap();
+            assert_eq!(staged(), 1);
+            let drop_cell = DropCellRequest { tenant: 0, cell };
+            let dropping = async { connect(2).await.drop_cell(drop_cell).await };
+            let dropped = madsim::time::timeout(Duration::from_secs(60), dropping).await;
+            dropped.expect("it waits for the live copy, which waits for it").unwrap();
+            assert_eq!(staged(), 0);
+        }
+    };
+    mgr.spawn(copying).await.unwrap();
+    Written::Persistent { cell, sequence }.check(&nodes[0]).await;
+}
+
 // Crash between live rounds, then corrupt a reused chunk of one cell, and leave a file of an earlier
 // round with another. Neither may reach the cell that moves, nor one move with it.
 #[madsim::test]
@@ -2691,9 +2729,13 @@ async fn an_abort_asked_where_an_old_copy_is_fences_no_writer() {
     let after = head::get(&*bucket, id).await.unwrap().unwrap().swaps;
     assert_eq!(after, before + 1, "the abort ended no offer");
     nodes[1].spawn(async move { commit(writer).await.close() }).await.unwrap();
-    // As it closes, its writer may write its head yet, which would end an offer made before.
-    mgr.spawn(quiesce_at(2, 12, cell)).await.unwrap();
-    moved_by(&mgr, &next, (2, 1)).await;
+    // Offered from memory, where its writer may not know yet that the abort wrote its head: that offer
+    // ended before, and the next is of the head as it is.
+    let offered = offering(&mgr, &next, 2).await;
+    if let Err(ended) = received(&mgr, &offered, 1).await {
+        assert!(ended.message().contains("ended before its move"), "{ended}");
+        moved_by(&mgr, &next, (2, 1)).await;
+    }
 }
 
 /// A target whose disk fails as it gives up a copy it had staged may keep any part of it (board 19979).

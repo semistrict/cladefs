@@ -1537,7 +1537,7 @@ impl Ahead {
         if self.looked.len() <= part {
             self.looked.resize_with(part + 1, || None);
         }
-        self.look = self.look.plus(seen.look);
+        self.look = seen.look.map_or(self.look, |look| self.look.plus(look));
         let held = match self.look.saves_little() {
             true => {
                 self.looked.iter_mut().flatten().for_each(|looked| looked.held = None);
@@ -1684,7 +1684,8 @@ fn frame_segment<D: Dir>(
     // compressing no more of them: compressing every part to tell was most of what framings took
     // with eight VMs framing at once, up to 0.9 s each; else by them all (TASK-310). The parts
     // packed ahead, held, held no more either way.
-    let look = read_parts.iter().fold(Look::default(), |look, part| look.plus(part.seen.look));
+    let looks = read_parts.iter().filter_map(|part| part.seen.look);
+    let look = looks.fold(Look::default(), Look::plus);
     let sampled = in_place_maybe && look.saves_little();
     if !sampled {
         framing::fill(&**raw, len, &mut read_parts)?;

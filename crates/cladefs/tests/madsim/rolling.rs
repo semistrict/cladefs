@@ -247,7 +247,11 @@ async fn a_vm_outlives_every_host_of_a_rolling_deployment() {
         guests = moved(&mut nodes, &manager, host, guests).await;
         let node = &nodes[usize::from(host) - 1];
         for &cell in &cells {
-            let left = dirs_of(node.id(), cladefs::CellId { tenant: 0, id: cell });
+            let mut left = dirs_of(node.id(), cladefs::CellId { tenant: 0, id: cell });
+            // What an earlier daemon of the host left goes with all of that one's, in the background.
+            let boot =
+                format!("boot-{}", base32_id::Short(daemon_on(node.id()).unwrap().boot_id()));
+            left.retain(|dir| dir.iter().any(|part| *part == *boot));
             assert_eq!(left, Vec::<PathBuf>::new(), "host {host} kept its copy of {cell}");
         }
         stopped(node, host).await;

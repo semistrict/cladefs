@@ -120,17 +120,18 @@ impl<'a> Open<'a> {
         self.cell.last_commit().unwrap()
     }
 
-    /// As [`Open::committed`], answered by the peer.
-    async fn answered(&self, sequence: u64, data: &[u8]) {
-        let commit = self.committed(sequence, data).await;
-        self.uploader.make_wal_durable(commit).await.unwrap();
-        assert!(self.uploader.wal_peer().is_some(), "commit {commit} is the bucket's");
-    }
-
-    /// Its bucket has all of it, and its head names no peer.
-    async fn uploaded(&self) {
-        self.uploader.uploaded(self.cell.last_commit().unwrap()).await.unwrap();
-        self.uploader.detach_wal_if_caught_up().await.unwrap();
+    /// As [`Open::committed`], answered by a peer of this writer's: in extent `sequence`, or, until the
+    /// writer let go of the peer of the one before it, in one after. Returns which.
+    async fn answered(&self, mut sequence: u64, data: &[u8]) -> u64 {
+        loop {
+            let commit = self.committed(sequence, data).await;
+            self.uploader.make_wal_durable(commit).await.unwrap();
+            let peer = self.uploader.wal_peer();
+            if peer.is_some_and(|peer| Some(peer.epoch) == self.uploader.writer_epoch()) {
+                return sequence;
+            }
+            sequence += 1;
+        }
     }
 
     /// Its host closes it with what its bucket lacks, as one does that can't upload it for now.
@@ -161,8 +162,7 @@ async fn a_host_gets_a_cell_back_with_what_another_wrote_however_often_its_peer_
     assert!(here.index().is_some(), "it closed with nothing its bucket lacks");
     let open = Open::by(&world, &peer, 6, (&elsewhere, 3)).await.unwrap();
     open.holds(1, &first).await;
-    open.uploaded().await;
-    open.answered(2, &second).await;
+    let last = open.answered(2, &second).await;
     open.closed_behind().await;
 
     peer.unread.store(true, SeqCst);
@@ -173,7 +173,7 @@ async fn a_host_gets_a_cell_back_with_what_another_wrote_however_often_its_peer_
     peer.unread.store(false, SeqCst);
     let open = Open::by(&world, &peer, 7, (&here, 2)).await.unwrap();
     open.holds(1, &first).await;
-    open.holds(2, &second).await;
+    open.holds(last, &second).await;
 }
 
 /// A commit's data is freed by a later one, and both wait for their backup peer as the disk gives back

@@ -312,9 +312,10 @@ async fn fenced(
 pub(crate) async fn remove_left(d: &Arc<Daemon>, cell: CellId) -> Result<bool, Errno> {
     let _taking = crate::migration::target::taking_cancelable(d, cell).await?;
     let pool = pool(d)?;
+    let ended = crate::migration::handover::end_kept(d, cell).await;
     let before = pool.copies(cell).len();
     sweep_for(d, cell, Sweeping::Dropping).await?;
-    Ok(pool.copies(cell).len() < before)
+    Ok(ended || pool.copies(cell).len() < before)
 }
 
 /// Sees to every directory that this daemon is to have gone from its disks: goes on with each removal

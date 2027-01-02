@@ -72,6 +72,9 @@ pub(super) struct Move {
     offered: Option<ReceiveCellHandoverRequest>,
     /// Whether the cell was taken on the target meanwhile, at the token that the move would give it.
     taken: Take,
+    /// Whether the move had landed there by then, and the daemon that had the cell by it ended: what
+    /// was taken is the cell that moved, as its bucket had it.
+    landed_before: bool,
     /// What each answer to its caller said, all of them true of where the cell ends up.
     told: Vec<Said>,
     /// Whether one of them ended it.
@@ -264,6 +267,7 @@ impl ExecCtx {
             answer: None,
             offered: None,
             taken: Take::No,
+            landed_before: false,
             told: Vec::new(),
             over: false,
             drained: BTreeSet::new(),
@@ -419,12 +423,17 @@ impl ExecCtx {
         }
         let mut taken = self.take_at_target(idx, dst).await;
         // The move under way has the cell's name there perhaps: it ends with its daemon.
+        let mut landed_before = false;
         if taken == Take::No && self.stop_process(dst).await {
+            let token = self.moves.iter().find(|m| m.cell == idx).map(Move::target_token);
+            let place = self.place_of(idx).await;
+            landed_before = place == token.map(|token| Place::Persistent { token });
             taken = self.take_at_target(idx, dst).await;
         }
         let boots = self.cluster.state.boots(dst);
         let Some(m) = self.moves.iter_mut().find(|m| m.cell == idx) else { return false };
         m.taken = taken;
+        m.landed_before = landed_before;
         if taken == Take::Unsure {
             let cell = &mut self.model.cells[idx];
             cell.contested = true;
@@ -959,7 +968,7 @@ impl ExecCtx {
         for said in &m.told {
             let agreed = match said {
                 Said::Source => at != At::Target && m.taken != Take::Landed,
-                Said::Target => at != At::Source && m.taken != Take::Landed,
+                Said::Target => at != At::Source && (m.taken != Take::Landed || m.landed_before),
                 Said::Left => at != At::Source,
                 Said::Deleted => matches!(place, Place::Gone | Place::Lost(_)),
                 Said::Nothing => true,

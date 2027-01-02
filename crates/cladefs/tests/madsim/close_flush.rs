@@ -204,6 +204,16 @@ impl Scene {
         self.try_vm(host).await.unwrap()
     }
 
+    /// A VM on host 2 with the cell, which that host takes from the bucket.
+    async fn vm_elsewhere(&self) -> Vm {
+        use crate::sim::coverage_guards::SimCellKind;
+        use crate::sim::{cluster::host_ip, reopening::taken_from_the_bucket};
+        let of = (SimCellKind::Disk, 64 << 20);
+        let taking = taken_from_the_bucket(host_ip(2), 2, self.cell(), of);
+        self.manager.spawn(taking).await.unwrap().unwrap();
+        self.vm(2).await
+    }
+
     /// The opening of the cell on its host, let go of before its VM goes.
     async fn opening(&self) -> Arc<cladefs::OpenCell> {
         let cell = self.cell();
@@ -511,30 +521,33 @@ async fn a_cell_that_lost_commits_is_not_moved() {
 /// lacks, if the cell is in memory to upload them, or with none such.
 #[madsim::test]
 async fn a_cell_is_dropped_though_its_bucket_is_out_of_reach() {
-    for uploaded in [false, true] {
-        let scene = Scene::kept_in_the_bucket().await;
-        let mut vm = scene.vm(1).await;
-        vm.write().await;
-        promptly(scene.sync()).await.unwrap();
-        if uploaded {
-            let memory = vm.goes();
-            madsim::time::sleep(SETTLED).await;
-            scene.bucket.hold_writes(Some(|_| true));
-            scene.drop_cell().await.unwrap();
-            assert!(!scene.has_directory(1).await);
-            scene.bucket.hold_writes(None);
-            assert_eq!(scene.vm(2).await.missing(&memory).await, [0; 0]);
-            continue;
-        }
-        scene.bucket.hold_writes(Some(post_copy::holds_data));
-        vm.write().await;
-        let memory = vm.goes();
-        madsim::time::sleep(SETTLED).await;
-        scene.drop_cell().await.unwrap();
-        assert!(!scene.has_directory(1).await);
-        scene.bucket.hold_writes(None);
-        assert_eq!(scene.vm(2).await.missing(&memory).await, [2]);
-    }
+    let scene = Scene::kept_in_the_bucket().await;
+    let mut vm = scene.vm(1).await;
+    vm.write().await;
+    promptly(scene.sync()).await.unwrap();
+    scene.bucket.hold_writes(Some(post_copy::holds_data));
+    vm.write().await;
+    let memory = vm.goes();
+    madsim::time::sleep(SETTLED).await;
+    scene.drop_cell().await.unwrap();
+    assert!(!scene.has_directory(1).await);
+    scene.bucket.hold_writes(None);
+    assert_eq!(scene.vm_elsewhere().await.missing(&memory).await, [2]);
+}
+
+/// Nor does one wait for it whose commits it has all: nothing of the cell is lost.
+#[madsim::test]
+async fn an_uploaded_cell_is_dropped_though_its_bucket_is_out_of_reach() {
+    let scene = Scene::kept_in_the_bucket().await;
+    let mut vm = scene.vm(1).await;
+    vm.write().await;
+    promptly(scene.sync()).await.unwrap();
+    scene.bucket.hold_writes(Some(|_| true));
+    let memory = vm.goes();
+    scene.drop_cell().await.unwrap();
+    assert!(!scene.has_directory(1).await);
+    scene.bucket.hold_writes(None);
+    assert_eq!(scene.vm_elsewhere().await.missing(&memory).await, [0; 0]);
 }
 
 /// Nor is such a cell said to be in its bucket, once what is left of it is: not until a VM opens it,

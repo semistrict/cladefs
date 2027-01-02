@@ -389,8 +389,21 @@ impl ExecCtx {
                     break;
                 }
                 kept = true;
-                let waited = healing.elapsed();
-                assert!(waited < LEFT_WITHIN, "host {h}, healed, keeps {left:#?}");
+                if healing.elapsed() >= LEFT_WITHIN {
+                    let mut known = Vec::new();
+                    for (cell, dir, offered) in daemon.staged() {
+                        let head = self.head_healed(cell).await;
+                        let head = head.map(|head| (head.swaps, head.epoch, head.token, head.copy));
+                        let known_as = self.model.cells.iter().find(|known| known.cell == cell.id);
+                        let model = known_as.map(|c| (c.owner, c.token, c.files_gone, c.deleted));
+                        known.push(format!(
+                            "{}: offered at {offered:?}, its head's (swaps, epoch, token, copy) \
+                             {head:?}, the model's (owner, token, files gone, deleted) {model:?}",
+                            dir.display()
+                        ));
+                    }
+                    panic!("host {h}, healed, keeps {left:#?}, of its staged copies {known:#?}");
+                }
                 madsim::time::sleep(AGAIN_AFTER).await;
             }
         }

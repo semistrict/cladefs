@@ -1591,6 +1591,8 @@ async fn peer_wal_clean_close_detaches_before_checkpoint() {
     let _latency = WalLatencyGuard::nvme();
     let (bucket, faults, objects) = world_of_objects();
     faults.set(Odds::NONE);
+    // Nor a checkpoint after any segment, of a cell that goes on: its peer is attached still.
+    bucket_cell::buggify::disable();
     let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::peer_wal(2));
     let _ended = crate::Ended(nodes.iter().map(|n| n.id()).collect());
     let mgr = manager();
@@ -1676,6 +1678,9 @@ async fn peer_wal_clean_close_detaches_before_checkpoint() {
 
     let daemon = daemon_on(n0).unwrap();
     let draining = nodes[0].spawn(async move { daemon.drain(CLEAN_DETACH_WITHIN).await });
+    // It drains before the bucket takes writes: a cell of a daemon that serves writes its last
+    // checkpoint ahead of its close, its peer attached still, which is no close's.
+    madsim::time::sleep(Duration::from_millis(50)).await;
     // Restore bucket writes and wait directly for `wind_down_clean`'s close checkpoint to reach
     // `writer::checkpoint`.
     faults.set(Odds::NONE);

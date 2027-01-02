@@ -67,7 +67,7 @@ mod index;
 mod pre_copy;
 use described::may_move;
 use pre_copy::{Counts, Have, Scratch};
-pub(crate) use pre_copy::{PreCopy, allow, cancel, pre_copy};
+pub(crate) use pre_copy::{PreCopy, allow, cancel, end_kept, pre_copy};
 
 /// Ends expired live copies, and sweeps what hand-overs left in the daemon's directories
 /// ([`copies::sweep_all`]).
