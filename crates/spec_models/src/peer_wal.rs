@@ -1092,7 +1092,9 @@ impl Model for PeerWalModel {
                         if let Some(p) = state.head_peer {
                             if p.host == h
                                 && state.inc[idx(h)] == p.inc
-                                && state.current_serving_writer().is_none()
+                                // Or one that gave up attaching `h`, its CAS landed unheard.
+                                && (state.current_serving_writer().is_none()
+                                    || (self.traced_aborts && state.stream_ended(h)))
                                 && state.current_recovering_writer().is_none()
                             {
                                 actions.push(Action::Take { h, as_orphan_drain: true });
@@ -1735,13 +1737,18 @@ impl Model for PeerWalModel {
             }
             Action::IssueAttachCas { h } => {
                 let Some(WriterPhase::Serving {
-                    ctrl: PeerCtrl::Attaching { cas_sent, .. }, ..
+                    ctrl: PeerCtrl::Attaching { target, cas_sent },
+                    ..
                 }) = &mut s.writer[idx(h)]
                 else {
                     return None;
                 };
+                let target = *target;
                 *cas_sent = true;
-                s.landed[idx(h)] = None;
+                // Asked for the same peer again, its writer may hear that the first CAS landed.
+                if s.landed[idx(h)] != Some(target) {
+                    s.landed[idx(h)] = None;
+                }
             }
             Action::LandUnheard { h } => {
                 let peer = last.unheard(h)?;

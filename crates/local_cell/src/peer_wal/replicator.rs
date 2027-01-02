@@ -492,18 +492,21 @@ impl PeerWalReplicator {
     }
 
     /// Gives up `stream`, whose peer no write was to name since it opened. Its replica goes with it,
-    /// unless an earlier stream's write to the same peer may have named it: the peer went on from
-    /// the replica of that one, as it does for a writer's epoch.
+    /// unless the head names it, as far as this writer knows, or an earlier stream's write to the
+    /// same peer may have: the peer went on from the replica of that one, as it does for a writer's
+    /// epoch.
     async fn give_up(&self, stream: &TrackedStream) {
         let peer = stream.peer();
-        let maybe_named = (self.lock_state().maybe_named.iter())
+        let known = self.head.current_wal_peer();
+        let maybe_named = (self.lock_state().maybe_named.iter().chain(&known))
             .any(|named| named.names(peer.epoch, peer.incarnation));
         stream.close(!maybe_named).await;
     }
 
     /// Lets go of every stream, each peer's replica left to it, if `why` says that another took the
     /// cell, which this writer can do nothing for any more: a peer that hears nothing of that takes
-    /// the writer for one that will, and never ends its own drain.
+    /// the writer for one that will, and never ends its own drain. And it attaches none from then on:
+    /// the peer it left may be the one the taker reads, and would go on from the same replica.
     ///
     /// Not for another reason. A write of this writer's that names a peer may land still, as none
     /// can once another wrote the head, and that peer, its stream ended, would sweep the replica as
@@ -512,9 +515,15 @@ impl PeerWalReplicator {
         if !matches!(why, bucket_cell::Error::Fenced | bucket_cell::Error::Deleted) {
             return;
         }
-        let left = std::mem::replace(&mut self.lock_state().ctrl, Ctrl::Detached);
+        let left = {
+            let mut g = self.lock_state();
+            g.closing = true;
+            std::mem::replace(&mut g.ctrl, Ctrl::Detached)
+        };
         // The streams' end is what the peers hear.
         drop(left);
+        // A record may wait for room on one.
+        self.state_changed.notify_waiters();
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, Shared> {
@@ -1889,6 +1898,8 @@ mod tests {
         peer: Mutex<Option<WalPeer>>,
         swaps: Mutex<Vec<Option<WalPeer>>>,
         fail_next_swap: AtomicBool,
+        /// The next swap finds that another took the cell.
+        taken: AtomicBool,
         /// The next write that names a first peer lands at once, and is never answered.
         lose_next_set: AtomicBool,
         /// The next swap lands at once, and is answered only once this is sent.
@@ -1917,6 +1928,9 @@ mod tests {
             expected: Option<WalPeer>,
             next: Option<WalPeer>,
         ) -> BoxFuture<'static, Result<bool, bucket_cell::Error>> {
+            if self.taken.load(Ordering::Acquire) {
+                return Box::pin(async { Err(bucket_cell::Error::Fenced) });
+            }
             if self.fail_next_swap.swap(false, Ordering::AcqRel) {
                 return Box::pin(async { Ok(false) });
             }
@@ -2366,6 +2380,39 @@ mod tests {
         assert!(!rep.ensure_attached().await.unwrap());
         let again = client.streams.lock().unwrap().get("peer1:9100").unwrap().clone();
         assert!(!again.dropped.load(Ordering::Acquire), "the head names it");
+    }
+
+    /// A writer that fails over hears that another took the cell, whose head names the peer still: a
+    /// later commit doesn't have it attach that peer again, nor then drop what the taker reads.
+    #[tokio::test]
+    async fn a_writer_taken_from_attaches_no_peer() {
+        let head = Arc::new(MockHead::default());
+        let client = Arc::new(MockClient {
+            peers: vec!["peer1:9100".into(), "peer2:9100".into()],
+            streams: Mutex::new(HashMap::new()),
+            on_open: Mutex::default(),
+            recovery_limit: crate::peer_wal::MAX_RECOVERY_BYTES,
+        });
+        let cell = CellId { tenant: 1, id: 83 };
+        let rep =
+            PeerWalReplicator::new(cell, 1, 0, client.clone(), head.clone(), Arc::new(|_| {}));
+        rep.replicate(rec(1)).await.unwrap();
+        let stream = client.streams.lock().unwrap().get("peer1:9100").unwrap().clone();
+        head.taken.store(true, Ordering::Release);
+        // The peer answers nothing more.
+        drop(stream.drain_tx.lock().unwrap().take());
+        rep.note_cold_ack(1, Some(0));
+        settle().await;
+
+        let opened = Arc::new(AtomicBool::new(false));
+        let opening = Arc::clone(&opened);
+        *client.on_open.lock().unwrap() =
+            Some(Box::new(move || opening.store(true, Ordering::Release)));
+        let commit = replicating(&rep, 2).await;
+        assert!(!opened.load(Ordering::Acquire), "a writer taken from opens a stream");
+        rep.uploads_ended(bucket_cell::Error::Fenced.into());
+        commit.await.unwrap().unwrap_err();
+        assert!(!stream.dropped.load(Ordering::Acquire), "the taker's head names it");
     }
 
     /// The uploader ends as a hand-off's head write is out: the peers, which sweep what the head
