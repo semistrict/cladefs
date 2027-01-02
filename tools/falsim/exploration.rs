@@ -1310,6 +1310,17 @@ impl PeerWalCell {
                     report_fail("peer_wal_acked_commit_lost", "DRIVER_FAIL", &msg);
                     bail!("peer_wal_acked_commit_lost {msg}");
                 }
+                // The cell is open here, and lacks what its guest was told of: the peer must live
+                // for that to be told from a double loss.
+                ExecReply::Ok(_, body)
+                    if body.contains("missing/unreadable live extent")
+                        && stops < 4
+                        && !faults.are_over()? =>
+                {
+                    stops += 1;
+                    faults.stop(hosts)?;
+                    deadline = Instant::now() + calm_limit;
+                }
                 ExecReply::Ok(..)
                 | ExecReply::Timeout(_)
                 | ExecReply::Truncated { .. }
@@ -1337,6 +1348,7 @@ impl PeerWalCell {
             if peer_restarted && self.acker_is_gone() == Some(true) {
                 eprintln!("peer_wal_reachability: cell {id} lost its writer and its peer: {took}");
                 falsim_device::probe("peer_wal_double_loss");
+                report_goal("peer_wal_double_loss_after", &last);
                 self.committed = self.uploaded;
                 self.attempts.clear();
                 return Ok(Readback::DoubleLoss);
@@ -1518,6 +1530,14 @@ impl Faults {
     }
 }
 
+/// Keeps `said` in the report, which has no console but the name of each goal reached.
+fn report_goal(goal: &str, said: &str) {
+    let said = said.lines().filter(|line| !line.starts_with("COMMIT_ACK "));
+    let said = said.flat_map(str::split_whitespace).collect::<Vec<_>>().join("_");
+    let said: String = said.chars().take(900).collect();
+    falsim_device::sometimes(&format!("{goal}:{said}"), true);
+}
+
 /// What a command said, or why nothing is known of it.
 fn exec_text(reply: &ExecReply) -> &str {
     match reply {
@@ -1654,16 +1674,15 @@ fn peer_wal_reachability() -> Result<()> {
             // Opening a cell again mends one that an error stopped for good: say so, as nothing
             // else would show it.
             falsim_device::probe("peer_wal_commits_resumed_after_reopening");
-            // The report keeps no console, but the name of each goal reached: the error is in one.
-            let why = said.lines().filter(|line| !line.starts_with("COMMIT_ACK "));
-            let why = why.flat_map(str::split_whitespace).collect::<Vec<_>>().join("_");
-            let why: String = why.chars().take(600).collect();
-            falsim_device::sometimes(&format!("peer_wal_resumed_after_reopening:{why}"), true);
+            report_goal("peer_wal_resumed_after_reopening", &said);
         }
         // A failpoint's error is meant to stop it, and says so in what the cell's daemon logged.
         if refused && !said.contains("buggify failpoint") && room.acker_is_gone() == Some(false) {
             // What stopped it may have come before this attempt, which only found it stopped.
-            let before = format!("grep -F {id} /tmp/logs/cladefsd.log | tail -n 3 | cut -c1-300");
+            let before = format!(
+                "grep -F {id} /tmp/logs/cladefsd.log | tail -n 2 | cut -c1-200; echo all:; \
+                 tail -n 3 /tmp/logs/cladefsd.log | cut -c1-200"
+            );
             let before = agent_exec(host_b, 3_000, &before);
             stopped = Some(format!("{said}\nlast_logged: {}", exec_text(&before)));
         }
