@@ -96,9 +96,9 @@ The VMs are gone then (they exit 158 or 160), and `sandbox-host` starts them aga
   `[peers].peers` can't name pods that don't exist yet.
   A lone host has no backup peer, and its `WAL` commits wait for the bucket.
 - **Lost hosts.**
-  A pod with a new disk is a new ephemeral incarnation.
-  Record `GetStatsResponse.incarnation` of each host that keeps ephemeral cells.
-  Once a pod is certainly gone, not just unreachable, have any live daemon `DecommissionHost` that incarnation, or the collector keeps its ephemeral cells' data for good.
+  Every start of `cladefsd` is a new ephemeral incarnation, on the same disk too, and the ephemeral cells of the one before are lost.
+  Record `GetStatsResponse.incarnation` of each host that keeps ephemeral cells, again after each restart of its daemon.
+  Once a pod is certainly gone, not just unreachable, or its daemon has restarted, have any live daemon `DecommissionHost` the old incarnation, or the collector keeps its ephemeral cells' data for good.
   `ENOENT` means that no cell names it, so there is nothing to do.
 - **Per-host settings.**
   `Grant`, `SetDiskLimit`, `SetDiskWeight`, `SetMemoryLimit` and `SetMemoryWeight` start from nothing on each host.
@@ -935,7 +935,7 @@ Or from a shell: `cladefsctl version TENANT/CELL`, then `cladefsctl fork TENANT/
 
 Ephemeral cells (`ForkCell(..., persistent: false)` or standalone `CreateCell(..., ephemeral: true)` / `ImportMemory(..., ephemeral: true)`) live only on one host's local disk with zero bucket uploads.
 A cell is ephemeral or persistent from its creation to its deletion: to keep an ephemeral cell's data in the bucket, write it to a persistent cell, such as a persistent fork of the same parent version.
-They end with their host, a pod's end included: before it, hand each over, or accept its loss.
+They end with their host's `cladefsd`, its crash and restart on the same disk or a pod's end included: before a planned end, hand each over, or accept its loss.
 A host-local suspend is for a VM that resumes before then.
 
 ### Host-local suspend/resume (zero bucket uploads)
@@ -975,7 +975,8 @@ If one of a VM's cells can't move, see [When only some cells of a VM moved](#whe
 
 **One write of the cell's head in the bucket moves it.**
 The source closes the cell and offers it, the target copies it whole and syncs it to its own disk, and only then does the target write the head, naming itself.
-Before that write the cell is the source's, and after it the target's: there is no state between, and no crash of either host loses the cell or leaves it to both.
+Before that write the cell is the source's, and after it the target's: there is no state between, and no crash of either host leaves it to both.
+A crash of the host that has an ephemeral cell loses it, as at any other time; a persistent one is there as its daemon starts again.
 If the head was written since the offer (the source took its cell back), the target's write fails.
 
 What to do with each outcome:
@@ -983,7 +984,7 @@ What to do with each outcome:
 | Answer | Where the cell is | Do |
 |---|---|---|
 | `StartCellHandover` fails with `EBUSY` | On the source: open there still, or offered by another plan, or [left half promoted](#cells-an-earlier-build-left-half-promoted) | Close it, or abort the other plan, then ask again; a cell left half promoted can't move. |
-| `PreCopyCellHandover` or `ReceiveCellHandover` fails with `ESTALE` | As its head says: the offer ended, or a `CreateCell` or another plan brought the cell to the target, or the plan names another host's `target_incarnation`, as when the call went to the source, or the target lost its disk and is a new host | Call `AbortCellHandover` on the source, then move the cell by a fresh plan. |
+| `PreCopyCellHandover` or `ReceiveCellHandover` fails with `ESTALE` | As its head says: the offer ended, or a `CreateCell` or another plan brought the cell to the target, or the plan names another host's `target_incarnation`, as when the call went to the source, or the target's daemon restarted and is a new host | Call `AbortCellHandover` on the source, then move the cell by a fresh plan. |
 | `ReceiveCellHandover` succeeds | On the target | Open it there, and call `FinishCellHandover` on the source. |
 | `FinishCellHandover` succeeds | Where `ReceiveCellHandover` put it, or a later move since, which may be back to the source; the copy that this plan left is gone for good | Nothing more: the move is over. |
 | `FinishCellHandover` fails with `EBUSY` | On the source: it has yet to move | Call `ReceiveCellHandover` until it succeeds, then ask again. |
@@ -991,7 +992,7 @@ What to do with each outcome:
 | `FinishCellHandover` fails with `ESTALE` | As its head says. The host asked has no copy that this plan left, and the cell didn't move by this plan, or is back on that host, or the call went to the target; or the host that got it was decommissioned, and the source keeps its copy | Nothing: no copy that this plan left is in the way. |
 | `FinishCellHandover` fails otherwise, or never answers | As its head says; the source may still have the copy that this plan left | Ask again. |
 | `StartCellHandover`, `PreCopyCellHandover` or `ReceiveCellHandover` fails otherwise, or never answers | As its head says | Ask again with the same arguments, or call `AbortCellHandover` on the source, as often as it takes to get one of the answers below. |
-| `AbortCellHandover` succeeds | On the source, and no late move can land | Open it on the source, or move it by a fresh plan. |
+| `AbortCellHandover` succeeds | On the source, and no late move can land; lost if the source's daemon restarted since the plan was made, and the cell is ephemeral | Open it on the source, or move it by a fresh plan. Opening an ephemeral cell that was lost fails with `ENOENT`. |
 | `AbortCellHandover` fails with `EEXIST` | No longer on the source: on the target, or where another plan moved it, or a `CreateCell` took it | Open it there, and call `FinishCellHandover` on the source; if a `CreateCell` took it, read what that leaves behind first, below. `ReceiveCellHandover`, asked again, succeeds only while the cell is where this plan moved it. |
 | `AbortCellHandover` fails with `ENOENT` | Nowhere: it was deleted | Nothing. |
 | `AbortCellHandover` fails with `EIO` | On the source, on a disk that can't be read, and may move yet | Bring the disk back, then ask again. |
@@ -999,8 +1000,11 @@ What to do with each outcome:
 - **A cell that a `CreateCell` took has what the bucket had of it, and what its Peer WAL backup did**, unlike one that a plan moved, which has all.
   Other commits, which the source never uploaded, are in the source's copy alone, and the cell can't have them back.
   `FinishCellHandover` removes them with that copy, as `DropCell` does: until then a persistent cell's fail the source's drain.
-- **An offer outlives its daemon.**
+- **A persistent cell's offer outlives its daemon.**
   After the source restarts, `AbortCellHandover` still takes back what the daemon before it offered.
+- **An ephemeral cell ends with its daemon**, offered or not: a source that restarts before the cell moved has lost it.
+  Abort the hand-over on the source all the same: it then makes sure that no late move lands.
+  A target that restarts has lost the ephemeral cells that moved to it, and refuses plans that name its last incarnation.
 - **Opening the cell on its source takes it back too**, with a write of the head first.
   A VM manager that starts the guest on the source before it knows the outcome gets the cell or an error, never a stale copy.
 - **One offer of a cell at a time.**
@@ -1017,7 +1021,7 @@ If the source was lost before the cell moved, the target keeps the copy it made 
 `ENOTCONN` says that a call between the two daemons, either way, failed or went unanswered, as when one of them has just restarted and the connection to it ended.
 It doesn't say whether the target took the cell.
 Ask again: a hand-over the target did take answers as it did.
-A target that crashed once the cell was its own has it as it starts.
+A target that crashed once a persistent cell was its own has it as it starts; an ephemeral one is lost with the daemon.
 
 A VM's `Ordered` commits are answered from memory, and made local (on the host's disk) moments later.
 A hand-over takes them all, or fails:
@@ -1034,7 +1038,7 @@ A hand-over takes them all, or fails:
   A VM booted on it goes on from what the disk holds, as after a crash of the host, and the cell can be moved again.
   `cladefsd` remembers this in memory alone: after its restart, what the disk holds is the cell, as after any crash.
 
-When a pod that held ephemeral cells is gone, call `DecommissionHost(incarnation)` (discoverable via `ListEphemeralHosts`, which counts the cells each owns) to write its tombstone in the bucket so the collector abandons its ephemeral cells.
+When a pod that held ephemeral cells is gone, or its `cladefsd` restarted, call `DecommissionHost(incarnation)` (discoverable via `ListEphemeralHosts`, which counts the cells each owns) to write its tombstone in the bucket so the collector abandons its ephemeral cells.
 An incarnation no cell names is refused with `ENOENT`, as it is most likely mistyped; `--none-ok` (`none_ok`) tombstones it anyway, for a host that may have made none.
 The daemon's own incarnation is refused with `EINVAL`.
 
@@ -1253,7 +1257,7 @@ Move them by the same calls, as [ephemeral cells](#peer-live-migration-of-epheme
 ## Starting a stopped VM on another host
 
 A stopped VM's persistent (bucket-backed) disks and SQLite cells open on any host that shares the bucket, whatever its peer site.
-An ephemeral cell lives on its host alone and can't be taken from the bucket (`ESTALE`): move it by a hand-over while its source is still up, or treat it as lost when the host ends.
+An ephemeral cell lives on its host alone and can't be taken from the bucket (`ESTALE`): move it by a hand-over while its source is still up, or treat it as lost when the host's daemon ends.
 The VM boots anew: its RAM is gone, unless it was [saved as a snapshot](#snapshotting-and-restoring-across-hosts).
 
 1. **Have the old host upload, if it is still there.**
@@ -1596,7 +1600,7 @@ cladefsctl ratchet s3://ROOT             # raise it to this build's current (or 
 | Extent frames (`extent_frame::FORMAT`) | Frozen from `3` | Framed object trailers (`cladefs3`). |
 | Block devices (`block_device::format::FORMAT`) | Frozen from `3` | Disk, SQLite, and memory cell B-trees. |
 | KMS objects & wrapped keys (`extent_keys::kms`) | Frozen from `bucket` 1, `bucket wrapped` 2, `local`/`real`/`aws`/`openbao` 1 | Refused as unauthentic before calling external KMS. |
-| Ephemeral host journal (`cladefs_core::ephemeral_host::FORMAT`) | Frozen from `2` | `[disk].ephemeral_journal`. The daemon refuses to boot, deleting nothing. |
+| Ephemeral host journal (`cladefs_core::ephemeral_host::FORMAT`) | Frozen from `2` | The `incarnation` an earlier build kept in `[disk].ephemeral_journal`. The daemon removes it at boot, unread. |
 | Firecracker snapshot extent state (`virtio_extent::persist::FORMAT`) | Frozen from `3` | The restore is refused. |
 | Machine snapshot metadata (`machined`) | Frozen from `2` | The restore is refused. |
 | Peer service (`peer.proto`, `cladefsd::peers`) | Each family's range read and version written | Hosts of two builds work together while each reads what the other writes. An ephemeral live migration or a Peer WAL session is refused with `ENOTSUP` otherwise. |

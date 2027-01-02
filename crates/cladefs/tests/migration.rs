@@ -30,6 +30,8 @@ const EXTENT: usize = 1 << 20;
 const BEFORE: u64 = 300;
 /// Extents written while the migration's rounds run.
 const DURING: u64 = 40;
+/// The fencing token of each daemon's placements.
+const TOKEN: u64 = 1;
 
 /// The directories of `cell` on a host rooted at `host_dir`.
 fn cell_dirs(host_dir: &Path, cell: CellId) -> Vec<PathBuf> {
@@ -73,7 +75,7 @@ fn daemon_logging(
     let mut cfg = cladefs::config::Config::default();
     cfg.daemon.vm_socket = Some(vms.clone());
     cfg.daemon.control_socket = Some(control.clone());
-    cfg.daemon.token = Some(1);
+    cfg.daemon.token = Some(TOKEN);
     cfg.bucket.url = Some(format!("file://{}/", bucket.display()));
     cfg.disk.part_cache = true;
     cfg.disk.ephemeral_journal = Some(dir.join("ephemeral"));
@@ -408,6 +410,13 @@ impl Forked {
         CellMove::new(self.child, source, self.target.incarnation())
     }
 
+    /// A move of the base cell, a persistent one, from the source to the target, of which nothing is
+    /// done.
+    fn planned_persistent(&self) -> CellMove {
+        let cell = CellId { tenant: self.version.tenant, id: self.version.cell };
+        CellMove::new_persistent(cell, &self.peers[0][0], TOKEN, TOKEN + 1)
+    }
+
     /// A move of the cell from the source to the target, which copied it already.
     fn copied(&self) -> CellMove {
         let moving = self.planned();
@@ -480,13 +489,13 @@ impl Forked {
     }
 }
 
-/// A hand-over the target never answers writes nothing to the cell's head, and leaves the cell
-/// closed on the source, offered, across its restart too: no other hand-over of it begins. The
-/// source keeps it once it is told to, by one write of the head, which ends the offer, whose move is
-/// refused from then on: it serves the cell with all its extents, and hands it over anew, whole.
+/// A hand-over the target is never asked to receive writes nothing to the cell's head, and leaves the
+/// cell closed on the source, offered: no other hand-over of it begins. The source keeps it once it
+/// is told to, by one write of the head, which ends the offer, whose move is refused from then on: it
+/// serves the cell with all its extents, and hands it over anew, whole.
 #[test]
 fn a_hand_over_ended_leaves_the_source_serving() {
-    let mut forked = forked(4);
+    let forked = forked(4);
     let before = read_head(&forked.bucket(), forked.child);
     let origin = before.made.origin().expect("ephemeral fork records its origin");
     let head = |forked: &Forked| {
@@ -497,14 +506,10 @@ fn a_hand_over_ended_leaves_the_source_serving() {
 
     let mut moving = forked.copied();
     assert_eq!(head(&forked), unwritten, "copying the live cell wrote its head");
-    forked.target.kill();
     forked.source.start(&mut moving).unwrap();
     assert_eq!(head(&forked), unwritten, "the offer wrote the head");
     assert!(clone_ref_exists(&forked.bucket(), origin, forked.child));
 
-    // The source restarted knows of the offer by what it left in the cell's directory.
-    forked.restart(0);
-    forked.restart(1);
     let again = forked.source.start(&mut forked.planned()).unwrap_err();
     assert_eq!(again.errno(), Some(cladefs::Errno::EBUSY), "offered twice at once");
     forked.source.abort(&moving).unwrap();
@@ -525,11 +530,10 @@ fn a_hand_over_ended_leaves_the_source_serving() {
 /// nobody told to abort it: the offer ends by a write of the head first.
 #[test]
 fn a_guest_opening_an_offered_cell_takes_it_back() {
-    let mut forked = forked(2);
+    let forked = forked(2);
     let before = read_head(&forked.bucket(), forked.child);
     let mut moving = forked.copied();
     forked.source.start(&mut moving).unwrap();
-    forked.restart(0);
     let own = |sequence| ExtentId { cell: forked.child.id, sequence };
     let client = CellClient::connect_cell(&forked.source.vms, forked.child).unwrap();
     assert!(read(&client, own(2)) == data(2));
@@ -542,6 +546,54 @@ fn a_guest_opening_an_offered_cell_takes_it_back() {
     forked.source.abort(&moving).unwrap();
     forked.target.abort(&moving).unwrap();
     forked.assert_served_again(3);
+}
+
+/// An ephemeral cell ends with its host's daemon (the user, 2026-12-28: it "should not survive a
+/// crash restart"; the glossary's boot ID): the daemon started again on the same disk is another
+/// host, which has no such cell, offered before or not. An abort there still ends the offer, so that
+/// no late move lands, and the incarnation lost is decommissioned as a lost host's is.
+#[test]
+fn an_ephemeral_cell_ends_with_its_daemon() {
+    use cladefs::Errno;
+    let mut forked = forked(2);
+    let lost = forked.source.incarnation();
+    let mut moving = forked.copied();
+    forked.source.start(&mut moving).unwrap();
+    forked.restart(0);
+    assert_ne!(forked.source.incarnation(), lost, "a boot took the last one's ID");
+
+    let gone = CellClient::connect_cell(&forked.source.vms, forked.child).map(drop).unwrap_err();
+    assert_eq!(gone.errno(), Some(Errno::ENOENT), "{gone:#}");
+    forked.source.abort(&moving).unwrap();
+    let late = forked.target.receive(&moving).unwrap_err();
+    assert_eq!(late.errno(), Some(Errno::ESTALE), "{late:#}");
+
+    let host = |decommissioned| EphemeralHost { incarnation: lost, cells: 1, decommissioned };
+    assert_eq!(forked.source.ephemeral_hosts(), [host(false)]);
+    forked.source.decommission(lost, false).unwrap();
+    assert_eq!(forked.source.ephemeral_hosts(), [host(true)]);
+}
+
+/// A persistent cell's offer outlives its source's daemon, which knows of it by what it left in the
+/// cell's directory: no other hand-over of the cell begins, and an abort takes the cell back, whole,
+/// its late move refused, though the target was down as the offer was made.
+#[test]
+fn a_persistent_cells_offer_outlives_its_daemon() {
+    use cladefs::Errno;
+    let mut forked = forked(1);
+    let cell = CellId { tenant: forked.version.tenant, id: forked.version.cell };
+    let mut moving = forked.planned_persistent();
+    forked.target.kill();
+    forked.source.start(&mut moving).unwrap();
+    forked.restart(0);
+    forked.restart(1);
+    let again = forked.source.start(&mut forked.planned_persistent()).unwrap_err();
+    assert_eq!(again.errno(), Some(Errno::EBUSY), "offered twice at once: {again:#}");
+    forked.source.abort(&moving).unwrap();
+    let late = forked.target.receive(&moving).unwrap_err();
+    assert_eq!(late.errno(), Some(Errno::ESTALE), "{late:#}");
+    let client = CellClient::connect_cell(&forked.source.vms, cell).unwrap();
+    assert!(read(&client, forked.inherited) == data(1), "its extent read otherwise");
 }
 
 /// Board 19633: the calls of a hand-over's target, sent to its source by mistake, are refused, and
@@ -636,41 +688,43 @@ fn an_abort_asked_again_leaves_a_cell_that_came_back() {
 #[test]
 fn a_bucket_failing_for_a_moment_says_its_errno_and_the_hand_over_goes_on() {
     use cladefs::Errno;
-    const FAILING: [(&str, &str); 1] = [("FAILPOINTS", "head::record_read=return")];
-    let mut forked = forked(4);
-    let mut moving = forked.planned();
+    let mut forked = forked(1);
 
-    forked.restart_with(0, &FAILING);
+    // The source's, of a persistent cell, which its daemon started again still has.
+    let mut moving = forked.planned_persistent();
+    forked.restart_with(0, &[("FAILPOINTS", "head::record_read=return")]);
     let failed = forked.source.allow(&moving).unwrap_err();
     assert_eq!(failed.errno(), Some(Errno::EIO), "{failed:#}");
     let failed = forked.source.start(&mut moving).unwrap_err();
     assert_eq!(failed.errno(), Some(Errno::EIO), "{failed:#}");
     forked.restart(0);
     forked.source.start(&mut moving).unwrap();
+    forked.source.abort(&moving).unwrap();
 
-    forked.restart_with(1, &FAILING);
-    let failed = forked.target.receive(&moving).unwrap_err();
-    assert_eq!(failed.errno(), Some(Errno::EIO), "{failed:#}");
-    assert_eq!(forked.dirs(0).len(), 1, "a hand-over that failed leaves the source its cell");
-
-    // The target failing with an errno that would say, were it an answer, that it refuses the cell
-    // or who holds it: the hand-over is neither ended nor taken for done, and can be asked again.
+    // The target's: a read of the bucket, then a step of its own failing with an errno that would
+    // say, were it an answer, that it refuses the cell or who holds it: the hand-over is neither
+    // ended nor taken for done, and the same one asked again moves the cell.
+    let staging =
+        |errno: Errno| format!("cladefsd::staging_handover=1*return({})->off", errno.raw());
     for (failing, said) in [
-        (Errno::EROFS, Errno::EROFS),
-        (Errno::ESTALE, Errno::ESTALE),
-        (Errno::EBUSY, Errno::EIO),
-        (Errno::EAGAIN, Errno::EIO),
-        (Errno::EEXIST, Errno::EIO),
+        ("head::record_read=1*return->off".to_owned(), Errno::EIO),
+        (staging(Errno::EROFS), Errno::EROFS),
+        (staging(Errno::ESTALE), Errno::ESTALE),
+        (staging(Errno::EBUSY), Errno::EIO),
+        (staging(Errno::EAGAIN), Errno::EIO),
+        (staging(Errno::EEXIST), Errno::EIO),
     ] {
-        let staging = format!("cladefsd::staging_handover=return({})", failing.raw());
-        forked.restart_with(1, &[("FAILPOINTS", &staging)]);
+        // Each a host of its own, as its daemon started again is, and a cell of its own.
+        forked.restart_with(1, &[("FAILPOINTS", &failing)]);
+        forked.child = forked.fork_another(4);
+        let mut moving = forked.planned();
+        forked.source.start(&mut moving).unwrap();
         let failed = forked.target.receive(&moving).unwrap_err();
-        assert_eq!(failed.errno(), Some(said), "{failing:?}: {failed:#}");
-        assert_eq!(forked.dirs(0).len(), 1, "{failing:?}: the source lost its cell");
+        assert_eq!(failed.errno(), Some(said), "{failing}: {failed:#}");
+        assert_eq!(forked.dirs(0).len(), 1, "{failing}: the source lost its cell");
+        forked.target.receive(&moving).unwrap();
+        forked.assert_moved(&moving, 4);
     }
-    forked.restart(1);
-    forked.target.receive(&moving).unwrap();
-    forked.assert_moved(&moving, 4);
 }
 
 /// Board 8521: an operator finds a lost host's incarnation by the cells whose heads name it, and
