@@ -6,6 +6,7 @@ load("@cladefs_crate_deps//:defs.bzl", "aliases", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_shared_library")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//tools/bazel:rust.bzl", "cladefs_rust_binary", "cladefs_rust_library", "cladefs_rust_test")
+load("//tools/bazel:wasm.bzl", "rust_wasm_bindgen_web")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -53,6 +54,15 @@ rust_shared_library(
         "//crates/extent_keys:extent_keys_pure_crypto",
         "//crates/formats",
     ] + all_crate_deps(normal = True),
+)
+
+# What a Worker or a page imports: the optimized cdylib with wasm-bindgen's JavaScript for it.
+rust_wasm_bindgen_web(
+    name = "web",
+    crate_name = "cladefs_wasm",
+    out_dir = "web",
+    tags = ["manual"],
+    wasm = ":cladefs_wasm_cdylib",
 )
 
 cladefs_rust_test(

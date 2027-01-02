@@ -23,8 +23,9 @@ use bucket_cell::layout::{CellId, Origin};
 use bucket_cell::{Error, gates};
 use bytes::Bytes;
 use extent_keys::kms::master::MasterKeys;
-use extent_keys::{KEY_LEN, Secret, Wrapped};
-use js_sys::{Array, Promise, Reflect, Uint8Array};
+use extent_keys::{HostGcm, KEY_LEN, Secret, TAG_LEN, Wrapped};
+use js_sys::{Array, Function, Promise, Reflect, Uint8Array};
+use std::cell::OnceCell;
 use std::sync::Arc;
 use wasm_bindgen::JsCast as _;
 use wasm_bindgen::prelude::*;
@@ -1056,4 +1057,70 @@ pub async fn kms_unwrap(
     let secret =
         kms.unwrap_for_tenant(tenant, &Wrapped(wrapped_bytes.to_vec())).await.map_err(js_err)?;
     Ok(Uint8Array::from(secret.expose().as_slice()))
+}
+
+thread_local! {
+    static HOST_GCM: OnceCell<(Function, Function)> = const { OnceCell::new() };
+}
+
+/// Has the host encrypt and decrypt with AES-256-GCM, which takes it a fraction of the time
+/// (`extent_keys::HostGcm`). Both functions work in place on `data`, and get views of this module's
+/// memory that are valid during the call alone:
+/// - `seal(key, nonce, aad, data)` returns the tag.
+/// - `open(key, nonce, aad, data, tag)` returns whether `data` was authentic.
+///
+/// One that throws must not have changed `data`, which this module then seals or opens itself.
+#[wasm_bindgen(js_name = "setHostGcm")]
+pub fn set_host_gcm(seal: Function, open: Function) {
+    HOST_GCM.with(|host| {
+        let _ = host.set((seal, open));
+    });
+    extent_keys::set_host_gcm(HostGcm { seal: host_seal, open: host_open });
+}
+
+/// Calls the host's function with views of `inputs` and of `data`, and with `tag` if it takes one.
+fn call_host(
+    function: impl Fn(&(Function, Function)) -> &Function,
+    inputs: [&[u8]; 3],
+    data: &mut [u8],
+    tag: Option<&[u8; TAG_LEN]>,
+) -> Option<JsValue> {
+    let args = Array::new();
+    for input in inputs {
+        // SAFETY: the view lasts for the call below, which returns before `input` is used again and
+        // does not enter this module, so its memory neither moves nor grows meanwhile.
+        let view = unsafe { Uint8Array::view(input) };
+        args.push(&view);
+    }
+    // SAFETY: as above; `data` is borrowed mutably, so nothing else refers to what the host writes.
+    let view = unsafe { Uint8Array::view_mut_raw(data.as_mut_ptr(), data.len()) };
+    args.push(&view);
+    if let Some(tag) = tag {
+        // SAFETY: as for `inputs`.
+        let view = unsafe { Uint8Array::view(tag) };
+        args.push(&view);
+    }
+    HOST_GCM.with(|host| function(host.get()?).apply(&JsValue::NULL, &args).ok())
+}
+
+fn host_seal(
+    key: &[u8; KEY_LEN],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    data: &mut [u8],
+) -> Option<[u8; TAG_LEN]> {
+    let sealed = call_host(|(seal, _)| seal, [key, nonce, aad], data, None)?;
+    let mut tag = [0; TAG_LEN];
+    sealed.dyn_into::<Uint8Array>().expect("a host's tag is bytes").copy_to(&mut tag);
+    Some(tag)
+}
+
+fn host_open(
+    key: &[u8; KEY_LEN],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    data: &mut [u8],
+    tag: &[u8; TAG_LEN],
+) -> Option<bool> {
+    Some(call_host(|(_, open)| open, [key, nonce, aad], data, Some(tag))?.is_truthy())
 }
