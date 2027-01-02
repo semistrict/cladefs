@@ -15,7 +15,7 @@ The approach is FoundationDB's.
 
 N daemons share a simulated bucket and a simulated network.
 Guests drive them through what a VM process asks.
-Daemons are killed, their disks kept (crashed: unsynced writes kept, lost, torn or garbage) or lost, and restarted.
+Daemons are killed, their disks kept (crashed: unsynced writes kept, lost, torn or garbage) or lost, and restarted with none of the cells they had.
 The network between them is partitioned, delayed and lossy; the bucket is slow, failing or out of reach.
 Every step is checked against what each guest was told at each durability level.
 A seed that fails replays, request for request.
@@ -122,6 +122,7 @@ A full disk: a simulated disk always reports a terabyte free, so disk pressure c
 ## Faults and BUGGIFY
 
 - **Hosts** are killed with their disk kept or lost, restarted at once or later, paused (a zombie writer), drained, and decommissioned.
+  Either way the daemon that comes up has none of the cells of the one before: a disk that is kept brings back its part cache, and the boot directories to delete.
   One host always stays alive, but for the moments after a crash cut.
 - **The disks** of every host fail calls, and cut their hosts' processes short (`Op::DiskFault`).
   `Swarm` and the profiles that draw from its operations draw it now and then, `Cutting` and `EphemeralDisk` in nearly every schedule.
@@ -180,10 +181,10 @@ The model ([model.rs](../../crates/cladefs_model/src/model.rs)) holds, for each 
 A fault lowers what may be expected by exactly what the level promises:
 
 - told `Uploaded`: reads back exactly, whatever was lost;
-- told `Wal`: reads back unless both the writer and its backup are lost.
-  Then the cell refuses every host, its writer's own too, until the operator declares the loss: a crash may have cost the writer's disk what it had not synced.
-  Declared, a writer up since still holds it all in its own log, and must give it back;
-- told `Ordered`: may be lost with its host;
+- told `Wal`: reads back unless the writer's daemon and its backup's both ended.
+  Then the cell refuses every host, its writer's own too, until the operator declares the loss.
+  Declared while the writer's daemon is up, the cell is all there, and must be given back;
+- told `Ordered`: may be lost as its daemon ends;
 - a commit whose answer never came: its exact bytes or nothing, and never anything else;
 - freed: must read as absent.
 
@@ -194,7 +195,7 @@ Three things look like more than they tell (board 20040):
   So a sync with nothing to upload seals no read of an extent while another host's log may hold a commit of it.
   A commit of the owner's own in the bucket ends every other log, and a version is one, whether the guest changed anything or not.
 - An answer comes from the daemon that is up as it is given.
-  If the host died of a crash cut after the step before, that daemon has what the crash left, and the model hears of the crash before the answer.
+  If the host died of a crash cut after the step before, that daemon has none of its cells, and the model hears of the crash before the answer.
 - A call whose daemon dies has no answer, as one that times out: all of it may be done, or nothing.
   A take told to drop the Peer WAL that is refused leaves it as it was only if the cell's head did not move, which the simulator reads from the bucket's objects.
 
@@ -206,13 +207,13 @@ An error that says data was lost fails the seed, whichever operation it came fro
 
 At the end the faults stop and everything heals ([heal.rs](../../crates/cladefs/tests/sim/heal.rs)), after which nothing may fail for good.
 Every host serves again.
-Every cell opens where the model has it, or is taken, on another host if its own crashed, and is read whole.
+Every cell opens where the model has it, or is taken, on another host if its daemon ended, and is read whole.
 A Peer WAL whose writer and backup are both lost must refuse the take; only then is the loss declared.
 Every persistent cell then syncs, and leaves no Peer WAL behind.
 Every hand-over settles, its cells where their heads and its caller's answers have them, and an ephemeral cell can still move once more.
-Every host lost with its disk is decommissioned, which ends the heads of the ephemeral cells lost with it and of no other.
-No host keeps the directory of a making or a hand-over that failed.
-A cell the model can't decide (never told durable and its host lost, or a deletion that gave no answer) is counted by a milestone of its own, `final_cell_*`, not passed over.
+Every boot ID that ended is decommissioned, which ends the heads of the ephemeral cells lost with its daemon and of no other.
+No host keeps the directory of a making or a hand-over that failed, nor an earlier daemon's boot directory.
+A cell the model can't decide (never told uploaded and its daemon ended, or a deletion that gave no answer) is counted by a milestone of its own, `final_cell_*`, not passed over.
 
 Some schedules then hold the collector to both its promises.
 Every host drains and stops, and the collector sweeps until it finds nothing more.
@@ -222,10 +223,12 @@ A `buggify::violated` from anywhere in the run fails it.
 ### Reopening anywhere
 
 One class of bug needs an oracle of its own: an error, retry or resume leaves memory differing from what is stored, and nothing heals it (boards 14755, 14767, 14773, 14819).
-The rule is that state is recomputed from storage, never patched in memory on an error path.
+The rule is that memory says what the bucket will once everything is uploaded, whatever failed on the way.
 [reopen.rs](../../crates/cladefs/tests/madsim/reopen.rs) checks it on one host under a workload of its own, and `Op::CheckReopenEquivalence` on any host of a cluster, with the same comparison ([reopening.rs](../../crates/cladefs/tests/sim/reopening.rs)).
 At one instant, with nothing awaited between, it copies the host's disk as a kill of the process would leave it, the bucket's objects, and what the live daemon holds of them.
 It boots a second daemon on the copies and compares the two.
+The second daemon has its part cache from the disk, and its cells from the bucket alone.
+So a cell's contents are compared only if its last commit was told uploaded; what the bucket says of the cell otherwise is checked against the model alone.
 The live daemon runs on.
 
 Progress is not compared (uploads still to do, the epoch), nor what a fresh daemon starts empty and fills, nor what the control API's callers set again after a restart.

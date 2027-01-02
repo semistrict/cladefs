@@ -1296,7 +1296,7 @@ fn disk_full(disk: &HostDisk, extra: u64) -> Option<DiskFull> {
     // part-cache admissions cannot both observe stale counters.
     std::sync::atomic::fence(Ordering::SeqCst);
     let (allowance, cache) = (disk.effective_allowance(), disk.cache.get());
-    let committed = disk.cells.charged().saturating_add(disk.wal.get());
+    let committed = disk.taken();
     if committed.saturating_add(cache) > allowance {
         disk.wake_governor();
     }

@@ -224,9 +224,8 @@ fn made_dirs(staging: &local_cell::HostDir, dir: &str) -> std::io::Result<()> {
 
 /// Has `daemon`, whether it serves peers or not, reap expired pre-copies from time to time, and
 /// sweep what makings and hand-overs left on its disks ([`crate::copies::sweep_all`]): a making that
-/// fails needs no peer to leave something, and a disk that could not be listed as the daemon booted
-/// is listed so, and what it has of cells whose commits the bucket lacks uploaded. Supervised: its
-/// panic aborts the daemon, which would keep them for ever (board 9414).
+/// fails needs no peer to leave something. Supervised: its panic aborts the daemon, which would keep
+/// them for ever (board 9414).
 pub(crate) fn start_reaping_on(daemon: &Arc<Daemon>) -> std::io::Result<()> {
     let idle = super::idle_on(daemon);
     let reaped = Arc::downgrade(daemon);

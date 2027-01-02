@@ -249,13 +249,6 @@ impl Daemon {
         Ok(daemon)
     }
 
-    /// Says that the daemon is about to boot from `config` ([`Daemon::boot`]): a [`Daemon::stop`]
-    /// before that waits for the boot if the disks have cells, as for one under way, rather than
-    /// say that nothing is left to upload.
-    pub fn about_to_boot(&self, config: &Config) {
-        self.daemon.about_to_boot(&config.inner);
-    }
-
     /// Boots the daemon to serve from `config`: its disks, part cache and bucket opened, its
     /// memory budget set, its governor started, and the sockets `config` names served; and this
     /// process's limit of open files raised to the most it may be, as the daemon keeps every

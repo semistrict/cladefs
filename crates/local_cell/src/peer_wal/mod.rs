@@ -433,6 +433,7 @@ fn records_of(files: VecDeque<Reading>) -> ReplicaRecords {
 /// One managed disk available to [`PeerWalStore`] for process-scoped replica files.
 #[derive(Clone, Debug)]
 pub struct PeerWalDisk {
+    /// A directory of this process's alone, which no other reads: its boot directory there.
     pub root: PathBuf,
     pub host_disk: Arc<HostDisk>,
 }
@@ -764,8 +765,8 @@ impl std::fmt::Debug for PeerWalStore {
 
 impl PeerWalStore {
     /// Initializes a process-scoped Peer WAL store across `disks`, binding to the daemon's
-    /// unified per-boot `boot_id` and wiping any stale `<disk>/peer-wal/` scratch directories left
-    /// by a prior process. It holds up to `recovery_limit` of a cell.
+    /// unified per-boot `boot_id`, each in a `peer-wal/` of its own that it makes: refused if there
+    /// is one, another process's. It holds up to `recovery_limit` of a cell.
     pub async fn open(
         boot_id: u64,
         disks: Vec<PeerWalDisk>,
@@ -775,15 +776,7 @@ impl PeerWalStore {
         ensure!(!disks.is_empty(), "PeerWalStore requires at least one managed disk");
         for disk in &disks {
             let dir = disk.root.join(PEER_WAL_SUBDIR);
-            if host_fs::aio::exists(&dir)
-                .await
-                .with_context(|| format!("checking stale peer-wal dir {}", dir.display()))?
-            {
-                host_fs::aio::remove_dir_all(&dir)
-                    .await
-                    .with_context(|| format!("wiping stale peer-wal dir {}", dir.display()))?;
-            }
-            host_fs::aio::create_dir_all(&dir)
+            host_fs::aio::create_dir(&dir)
                 .await
                 .with_context(|| format!("creating peer-wal dir {}", dir.display()))?;
         }
@@ -1666,7 +1659,7 @@ mod tests {
     }
 
     #[test]
-    fn store_enforces_incarnation_open_epoch_fence_trim_and_wipe_on_restart() {
+    fn store_enforces_incarnation_open_epoch_fence_and_trim() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
             let tmp = tempfile::tempdir().unwrap();
@@ -1731,8 +1724,13 @@ mod tests {
             assert_eq!(host_disk.wal.get(), 0);
             assert_eq!(store.active_count(), 0);
 
-            // Process restart wipes peer-wal and uses a new boot ID.
+            // No other process takes over what it has: the next one has a directory and a boot ID
+            // of its own.
             drop(store);
+            let taken = PeerWalStore::open(0x1005, vec![disk.clone()], MAX_RECOVERY_BYTES).await;
+            assert!(taken.is_err(), "another process's replicas taken");
+            let next = tempfile::tempdir().unwrap();
+            let disk = PeerWalDisk { root: next.path().to_path_buf(), ..disk };
             let store2 = PeerWalStore::open(0x1005, vec![disk], MAX_RECOVERY_BYTES).await.unwrap();
             assert_ne!(store2.incarnation(), inc1);
             assert!(!store2.check_incarnation(inc1));

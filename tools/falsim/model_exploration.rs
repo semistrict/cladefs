@@ -16,7 +16,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use cladefs_model::config::BucketFaultLevel;
 use cladefs_model::coverage_guards::{SimCellKind, SimCommit, SimFsync};
 use cladefs_model::model::{
-    BlockSpec, Crash, Ending, PinnedReader, Publicness, VersionSnapshot, is_loss_error,
+    BlockSpec, Ending, PinnedReader, Publicness, VersionSnapshot, is_loss_error,
 };
 use cladefs_model::observer::{
     ActiveFaults, CoverageReport, Outcome, REQUIRED_MILESTONES, StepObservation, WalPhase,
@@ -50,7 +50,6 @@ const DEFAULT_CELL_CAPACITY: u64 = 8 * 1024 * 1024;
 const LARGE_CELL_CAPACITY: u64 = 16 * 1024 * 1024;
 const MAX_CELLS: usize = 6;
 const MAX_READERS: usize = 8;
-const DISK_MARK: &str = "/data/.model-disk";
 /// How often, and how far apart, anything is tried once every fault is healed.
 const HEAL_ATTEMPTS: usize = 150;
 const HEAL_AGAIN_AFTER: Duration = Duration::from_millis(100);
@@ -855,9 +854,9 @@ struct PendingHandover {
     digests_hex: Vec<String>,
     offers: Vec<Value>,
     is_eph: bool,
-    /// How often each host had crashed when its part of the plan began.
-    src_mark: HostCrashes,
-    dst_mark: HostCrashes,
+    /// How many daemons of each host had ended when its part of the plan began.
+    src_ends: u32,
+    dst_ends: u32,
     taken: TakenBeside,
     /// An abort said that the cell stays on its source: no `receive` may land after that.
     said_stayed: bool,
@@ -879,13 +878,6 @@ fn ensure_told(agreed: bool, plan: &PendingHandover, what: &str) -> Result<()> {
     );
     ensure!(agreed, "cell {} from host {} to {} is {what}", plan.cell_id, plan.src, plan.dst);
     Ok(())
-}
-
-/// Crashes of one host that the executor knows of.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct HostCrashes {
-    disk_losses: u32,
-    boots: u32,
 }
 
 /// What came of a take on the target beside its hand-over.
@@ -961,7 +953,8 @@ struct VmExecutor {
     pending_handovers: BTreeMap<u64, PendingHandover>,
     last_plan: Option<PendingHandover>,
     late_plan_flip: bool,
-    host_crashes: BTreeMap<u8, HostCrashes>,
+    /// How many daemons of each host ended, as the executor knows.
+    daemon_ends: BTreeMap<u8, u32>,
     /// The daemon's last refusal to take or open a cell, for checks that turn on its reason.
     last_refusal: Option<Value>,
     /// The last take got as far as a `CreateCell` that may have reached the bucket.
@@ -970,8 +963,6 @@ struct VmExecutor {
     stat_at_once: bool,
     /// Cells told deleted from under a hand-over: none may have a live head.
     told_deleted: BTreeSet<u64>,
-    /// Hosts whose disks have [`DISK_MARK`], for all the executor knows.
-    marked: BTreeSet<u8>,
     /// Final verification has begun: what it does itself says nothing of what the steps reach.
     healed: bool,
     plan_seq: u64,
@@ -1033,12 +1024,11 @@ impl VmExecutor {
             pending_handovers: BTreeMap::new(),
             last_plan: None,
             late_plan_flip: false,
-            host_crashes: BTreeMap::new(),
+            daemon_ends: BTreeMap::new(),
             last_refusal: None,
             take_begun: false,
             stat_at_once: false,
             told_deleted: BTreeSet::new(),
-            marked: BTreeSet::new(),
             healed: false,
             plan_seq: 1,
             wal_follows_witness: track_wal_follows.then(WalFollowsWitness::default),
@@ -1094,70 +1084,39 @@ impl VmExecutor {
         self
     }
 
-    /// Leaves a file on `host`'s disk, which is there for as long as that disk is.
-    fn mark_disk(&self, host: u8) -> Result<()> {
-        let (_, ip) = self.host_info(host);
-        let mark = format!("touch {DISK_MARK} && sync {DISK_MARK} /data");
-        for _ in 0..HEAL_ATTEMPTS {
-            // Cut off or restarting under nemesis: asked again.
-            if matches!(chaos_agent_exec(ip, 4000, &mark), Ok((Some(0), _))) {
-                return Ok(());
-            }
-            std::thread::sleep(HEAL_AGAIN_AFTER);
-        }
-        bail!("host {host}'s disk can't be marked");
-    }
-
-    /// Learns each host's boot and marks its disk, before the first operation.
-    fn mark_disks(&mut self) -> Result<()> {
+    /// Learns each host's boot, before the first operation.
+    fn learn_boots(&mut self) -> Result<()> {
         (1..=self.host_count()).try_for_each(|host| self.refresh_host_identities(host))
     }
 
-    /// Whether `host`'s disk is the one that was marked; `None` if it does not say.
-    fn disk_kept(&self, host: u8) -> Option<bool> {
-        let (_, ip) = self.host_info(host);
-        let look = format!("if [ -e {DISK_MARK} ]; then echo kept; else echo lost; fi");
-        match chaos_agent_exec(ip, 2000, &look) {
-            Ok((Some(0), said)) if said.trim() == "kept" => Some(true),
-            Ok((Some(0), said)) if said.trim() == "lost" => Some(false),
-            // Cut off or restarting under nemesis: no evidence of either.
-            Ok(_) | Err(_) => None,
-        }
-    }
-
-    /// Tells the model of a crash of `host` that nemesis made, if its disk or its daemon's boot says
-    /// so. Whether both said: a host that can't be asked is taken for neither crashed nor up.
+    /// Tells the model of the end of `host`'s daemon that nemesis made, if the boot of the one that
+    /// is up says so. Whether it said: a host that can't be asked is taken for neither.
     fn reconcile_host(&mut self, host: u8) -> Result<bool> {
         let (_, ip) = self.host_info(host);
         let known = self.host_boots.get(&host).copied();
         let known = known.with_context(|| format!("host {host}'s boot was never told"))?;
-        let (Some(boot), Some(kept)) = (fetch_host_boot_id(ip), self.disk_kept(host)) else {
-            return Ok(false);
-        };
-        let crash = match (kept, boot == known) {
-            (false, _) => Crash::DiskLost,
-            (true, false) => Crash::PowerLost,
-            (true, true) => return Ok(true),
-        };
-        record_falsim_hit(&format!("model_unseen_crash.{crash:?}"));
-        self.note_unseen_crash(host, crash);
-        self.refresh_host_identities(host)?;
+        let Some(boot) = fetch_host_boot_id(ip) else { return Ok(false) };
+        if boot != known {
+            record_falsim_hit("model_unseen_crash");
+            self.note_unseen_crash(host);
+            self.refresh_host_identities(host)?;
+        }
         Ok(true)
     }
 
-    fn note_unseen_crash(&mut self, host: u8, crash: Crash) {
+    fn note_unseen_crash(&mut self, host: u8) {
         let incarnation = self.host_incarnations.get(&host).copied().unwrap_or(0);
         if incarnation != 0 {
             self.lost_incarnations.insert(incarnation);
         }
         self.open_guests.retain(|_, owner| *owner != host);
         self.live_readers.retain(|reader| reader.meta.host != host);
-        self.note_host_crash(host, crash, incarnation);
+        self.note_daemon_ended(host, incarnation);
         self.model.on_host_restart(host);
     }
 
     /// Before an operation: what nemesis crashed since the last one, so that what this one is
-    /// answered counts for the boots and disks that answer. False if a host that should be up can't
+    /// answered counts for the boots that answer. False if a host that should be up can't
     /// be asked, and so the operation not either.
     fn reconcile_hosts(&mut self) -> Result<bool> {
         for host in 1..=self.host_count() {
@@ -1180,24 +1139,6 @@ impl VmExecutor {
     }
 
     fn refresh_host_identities(&mut self, host: u8) -> Result<()> {
-        // Before its new boot and incarnation are learned: what is lost is the last ones.
-        if self.nemesis {
-            // Marked before, and kept by what it is known to have gone through since.
-            if self.marked.contains(&host) {
-                let mut kept = None;
-                for _ in 0..HEAL_ATTEMPTS {
-                    kept = self.disk_kept(host);
-                    if kept.is_some() {
-                        break;
-                    }
-                    std::thread::sleep(HEAL_AGAIN_AFTER);
-                }
-                if !kept.with_context(|| format!("host {host}'s disk can't be read"))? {
-                    record_falsim_hit("model_unseen_crash.DiskLost");
-                    self.note_unseen_crash(host, Crash::DiskLost);
-                }
-            }
-        }
         let (_, ip) = self.host_info(host);
         let mut boot = fetch_host_boot_id(ip);
         let mut incarnation = fetch_incarnation(ip);
@@ -1230,10 +1171,6 @@ impl VmExecutor {
         }
         if let Some(incarnation) = incarnation {
             self.host_incarnations.insert(host, incarnation);
-        }
-        if self.nemesis {
-            self.mark_disk(host)?;
-            self.marked.insert(host);
         }
         self.send_zones(host)
     }
@@ -1477,28 +1414,14 @@ impl VmExecutor {
         Ok(resp)
     }
 
-    fn crashes_of(&self, host: u8) -> HostCrashes {
-        self.host_crashes.get(&host).copied().unwrap_or_default()
+    fn daemon_ends(&self, host: u8) -> u32 {
+        self.daemon_ends.get(&host).copied().unwrap_or_default()
     }
 
-    fn note_host_crash(&mut self, host: u8, crash: Crash, ephemeral_incarnation: u64) {
-        if crash == Crash::DiskLost {
-            self.marked.remove(&host);
-        }
-        let crashes = self.host_crashes.entry(host).or_default();
-        crashes.boots += 1;
-        crashes.disk_losses += u32::from(crash == Crash::DiskLost);
-        self.model.on_host_crash(host, crash, ephemeral_incarnation);
-    }
-
-    /// The worst crash of `host` since `mark`.
-    fn crashed_since(&self, host: u8, mark: HostCrashes) -> Option<Crash> {
-        let now = self.crashes_of(host);
-        if now.disk_losses != mark.disk_losses {
-            Some(Crash::DiskLost)
-        } else {
-            (now.boots != mark.boots).then_some(Crash::PowerLost)
-        }
+    /// The daemon of `host` ended, however it did, with all it had.
+    fn note_daemon_ended(&mut self, host: u8, ephemeral_incarnation: u64) {
+        *self.daemon_ends.entry(host).or_default() += 1;
+        self.model.on_host_crash(host, ephemeral_incarnation);
     }
 
     /// Drops the copy of cell `idx` on `host`, which a manager does only where the cell is not.
@@ -2433,6 +2356,7 @@ impl VmExecutor {
             "cell": self.model.cells[idx].cell,
             "capacity": next_cap,
         });
+        self.model.cells[idx].at_rest = false;
         let resp = match self.call_host(owner, &req) {
             Ok(v) => v,
             Err(_) => return Ok(Outcome::GaveUp),
@@ -4326,7 +4250,7 @@ impl VmExecutor {
 
     /// Kills only the `cladefsd` process on `host` (kernel and `/data` disk preserved) via
     /// `StopDaemon` (`/tmp/intentional-kill`), waits for `host_explore.sh` to restart a fresh
-    /// `cladefsd`, and updates the model (`Crash::Stopped` -> `daemon_stopped`).
+    /// `cladefsd`, and updates the model (`daemon_stopped`).
     fn stop_process(&mut self, host: u8) -> Result<bool> {
         if self.is_host_down(host) {
             return Ok(false);
@@ -4374,7 +4298,7 @@ impl VmExecutor {
         if let Some(b) = old_boot {
             self.lost_wal_incarnations.insert(RawWalId::Boot(b));
         }
-        self.note_host_crash(host, Crash::Stopped, eph_inc);
+        self.note_daemon_ended(host, eph_inc);
         self.model.on_host_restart(host);
         self.refresh_host_identities(host)?;
         if told {
@@ -4451,8 +4375,8 @@ impl VmExecutor {
             digests_hex: Vec::new(),
             offers: Vec::new(),
             is_eph,
-            src_mark: self.crashes_of(src),
-            dst_mark: self.crashes_of(dst),
+            src_ends: self.daemon_ends(src),
+            dst_ends: self.daemon_ends(dst),
             taken: TakenBeside::No,
             said_stayed: false,
             said_moved: false,
@@ -4562,7 +4486,7 @@ impl VmExecutor {
 
     /// The cell is its target's, by an answer: what that host lost since, the cell lost too.
     fn note_handed_over(&mut self, idx: usize, plan: PendingHandover) -> Result<()> {
-        let since = self.crashed_since(plan.dst, plan.dst_mark);
+        let ended = self.daemon_ends(plan.dst) != plan.dst_ends;
         ensure_told(
             !plan.said_stayed && plan.taken != TakenBeside::Landed,
             &plan,
@@ -4572,10 +4496,9 @@ impl VmExecutor {
         let cell = &mut self.model.cells[idx];
         if plan.is_eph {
             cell.ephemeral_handed_over(plan.dst, plan.target_inc);
-            if since.is_some() {
-                // It was bound to the boot that ended.
-                cell.lost_with_its_disk();
-                self.report.milestone("ephemeral_lost_with_its_disk");
+            if ended {
+                cell.lost_with_its_daemon();
+                self.report.milestone("ephemeral_lost_with_its_daemon");
             } else {
                 self.report.milestone(if self.healed {
                     "healed_cell_moved"
@@ -4584,7 +4507,7 @@ impl VmExecutor {
                 });
             }
         } else {
-            cell.handed_over(plan.dst, plan.target_token, since);
+            cell.handed_over(plan.dst, plan.target_token, ended);
             cell.head_durable = true;
             self.report.milestone("handover_committed");
         }
@@ -4640,9 +4563,9 @@ impl VmExecutor {
             TakenBeside::No => self.settle_failed_handover(idx, plan, answered),
             TakenBeside::Landed => {
                 ensure_told(!plan.said_moved, &plan, "told moved, and was taken instead")?;
-                let since = self.crashed_since(plan.dst, plan.dst_mark);
+                let ended = self.daemon_ends(plan.dst) != plan.dst_ends;
                 let cell = &mut self.model.cells[idx];
-                cell.taken_beside(plan.dst, plan.target_token, since);
+                cell.taken_beside(plan.dst, plan.target_token, ended);
                 cell.head_durable = true;
                 self.last_plan = Some(plan);
                 Ok(Outcome::Done)
@@ -5076,7 +4999,7 @@ impl VmExecutor {
                     return Ok(false);
                 }
                 // Its files are there from now on, for a crash to take.
-                plan.dst_mark = self.crashes_of(plan.dst);
+                plan.dst_ends = self.daemon_ends(plan.dst);
                 self.report.milestone("taken_beside_its_hand_over");
                 let late = self.call_host(plan.dst, &plan.base_req("receive"));
                 plan.said_moved |= matches!(&late, Ok(resp) if is_ok(resp));
@@ -5154,11 +5077,11 @@ impl VmExecutor {
         pending: PendingHandover,
         was_refused: bool,
     ) -> Result<Outcome> {
-        // When the source pod was permanently lost (or is currently down), resolve on `dst`
-        // (`docs/operating.md` "A move cut short") rather than depending on `src` returning.
-        let src_lost = self.crashes_of(pending.src).disk_losses != pending.src_mark.disk_losses;
+        // Once the source's daemon ended, resolve on `dst` (`docs/operating.md` "A move cut short")
+        // rather than depending on `src` returning.
+        let src_ended = self.daemon_ends(pending.src) != pending.src_ends;
         let abort_host =
-            if src_lost || self.is_host_down(pending.src) { pending.dst } else { pending.src };
+            if src_ended || self.is_host_down(pending.src) { pending.dst } else { pending.src };
         let abort_resp = self.call_host(abort_host, &pending.base_req("abort"));
         match abort_resp {
             Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => {
@@ -5182,19 +5105,14 @@ impl VmExecutor {
                         pending.cell_id,
                         pending.dst
                     );
-                    let dst_lost =
-                        self.crashed_since(pending.dst, pending.dst_mark) == Some(Crash::DiskLost);
+                    let dst_ended = self.daemon_ends(pending.dst) != pending.dst_ends;
                     self.model.cells[idx].moving = None;
                     self.model.cells[idx].settle_crash();
-                    if pending.is_eph
-                        && self.crashed_since(pending.src, pending.src_mark).is_some()
-                        && !self.model.cells[idx].deleted
-                    {
-                        // It is bound to the boot that ended, its disk kept or not.
-                        self.model.cells[idx].lost_with_its_disk();
-                        self.report.milestone("ephemeral_lost_with_its_disk");
+                    if pending.is_eph && src_ended && !self.model.cells[idx].deleted {
+                        self.model.cells[idx].lost_with_its_daemon();
+                        self.report.milestone("ephemeral_lost_with_its_daemon");
                     }
-                    if pending.is_eph && dst_lost && !self.model.cells[idx].deleted {
+                    if pending.is_eph && dst_ended && !self.model.cells[idx].deleted {
                         self.report.milestone("ephemeral_kept_from_a_replaced_host");
                     }
                     self.last_plan = Some(pending);
@@ -5273,7 +5191,7 @@ impl VmExecutor {
                     && cur_boot != old_boot
                 {
                     self.lost_wal_incarnations.insert(RawWalId::Boot(b));
-                    self.note_host_crash(h, Crash::PowerLost, eph_inc);
+                    self.note_daemon_ended(h, eph_inc);
                     self.model.on_host_restart(h);
                     self.refresh_host_identities(h)?;
                 } else if wait_host_healthy(&name, ip, 30).is_ok() {
@@ -5282,7 +5200,7 @@ impl VmExecutor {
                         && new_b != old_b
                     {
                         self.lost_wal_incarnations.insert(RawWalId::Boot(old_b));
-                        self.note_host_crash(h, Crash::PowerLost, eph_inc);
+                        self.note_daemon_ended(h, eph_inc);
                         self.model.on_host_restart(h);
                         self.refresh_host_identities(h)?;
                     }
@@ -5305,11 +5223,10 @@ impl VmExecutor {
             if self.model.on_host_drained(h) {
                 self.report.milestone("unopened_cell_host_drained");
             }
-            let crash = if lose_disk { Crash::DiskLost } else { Crash::Stopped };
-            if crash == Crash::DiskLost {
+            if lose_disk {
                 self.report.milestone("host_drained_disk_lost");
             }
-            self.note_host_crash(h, crash, eph_inc);
+            self.note_daemon_ended(h, eph_inc);
             if restart_after {
                 wait_host_healthy(&name, ip, 120)?;
                 self.model.on_host_restart(h);
@@ -5328,7 +5245,7 @@ impl VmExecutor {
                 if let Some(b) = old_boot {
                     self.lost_wal_incarnations.insert(RawWalId::Boot(b));
                 }
-                self.note_host_crash(h, Crash::PowerLost, eph_inc);
+                self.note_daemon_ended(h, eph_inc);
                 if restart_after {
                     let _ = wait_host_healthy(&name, ip, 120);
                     self.model.on_host_restart(h);
@@ -5800,8 +5717,8 @@ impl VmExecutor {
     }
 
     /// Real-VM reopen equivalence check for persistent `at_rest` cells on `host`:
-    /// snapshots `StatCell` + every readable extent, stops & restarts `cladefsd` cleanly on the
-    /// same ext4 disk (`Crash::Stopped` via `StopDaemon`), and verifies the freshly reopened daemon
+    /// snapshots `StatCell` + every readable extent, stops & restarts `cladefsd` on the same ext4
+    /// disk (`StopDaemon`), and verifies the fresh daemon, which has the cells from the bucket,
     /// reports identical capacities and bit-for-bit extents.
     fn op_check_reopen_equivalence(&mut self, host: u8) -> Result<Outcome> {
         let h = self.pick_host(host);
@@ -6012,7 +5929,7 @@ impl VmExecutor {
 
         if lose_disk {
             sim::call("replace", json!({ "node": name }))?;
-            self.note_host_crash(h, Crash::DiskLost, eph_inc);
+            self.note_daemon_ended(h, eph_inc);
             if restart_now {
                 self.await_restarted(h)?;
             } else {
@@ -6021,7 +5938,7 @@ impl VmExecutor {
             }
         } else {
             sim::call("crash", json!({ "node": name }))?;
-            self.note_host_crash(h, Crash::PowerLost, eph_inc);
+            self.note_daemon_ended(h, eph_inc);
             if restart_now {
                 sim::call("restart", json!({ "node": name }))?;
                 self.await_restarted(h)?;
@@ -6231,7 +6148,7 @@ impl VmExecutor {
                 wait_host_healthy(&name, ip, 120)?;
                 self.model.on_host_restart(h);
             }
-            if self.nemesis && !was_down && !self.marked.is_empty() {
+            if self.nemesis && !was_down && self.host_boots.contains_key(&h) {
                 let mut told = false;
                 for _ in 0..HEAL_ATTEMPTS {
                     told = self.reconcile_host(h)?;
@@ -6240,7 +6157,7 @@ impl VmExecutor {
                     }
                     std::thread::sleep(HEAL_AGAIN_AFTER);
                 }
-                ensure!(told, "host {h} tells neither its boot nor its disk, healed");
+                ensure!(told, "host {h} does not tell its boot, healed");
             }
             self.refresh_host_identities(h)?;
         }
@@ -6836,8 +6753,7 @@ impl VmExecutor {
     }
 
     /// Whether cell `idx`, taken for lost with its host, moved after all. Its host decommissioned,
-    /// the collector ends its head unless it moved before. The bucket says which: a host that kept
-    /// its disk may have the copy of a boot that ended, and refuses it.
+    /// the collector ends its head unless it moved before. The bucket says which.
     fn moved_after_all(&mut self, idx: usize) -> Result<bool> {
         let (tenant, cell) = (self.model.cells[idx].tenant, self.model.cells[idx].cell);
         let open = json!({ "op": "OpenCell", "tenant": tenant, "cell": cell, "keep_open": false });
@@ -6849,9 +6765,9 @@ impl VmExecutor {
                 match self.call_host(host, &open) {
                     Ok(resp) if is_ok(&resp) => {
                         let incarnation = self.host_incarnations.get(&host).copied().unwrap_or(0);
-                        self.model.cells[idx].moved_from_a_lost_disk();
+                        self.model.cells[idx].moved_from_a_lost_daemon();
                         self.model.cells[idx].ephemeral_handed_over(host, incarnation);
-                        self.report.milestone("final_moved_from_a_lost_disk");
+                        self.report.milestone("final_moved_from_a_lost_daemon");
                         return Ok(true);
                     }
                     Ok(resp) => said.push(resp.to_string()),
@@ -7334,7 +7250,7 @@ fn run_corpus_ops_workload() -> Result<()> {
     }
 
     let ops = explore_ops(&seeds)?;
-    exec.mark_disks()?;
+    exec.learn_boots()?;
     for op in ops {
         exec.execute_op(op)?;
     }
@@ -7951,7 +7867,7 @@ fn run_profiles_and_corpus_workload() -> Result<()> {
     }
 
     let ops = explore_ops(&seeds)?;
-    exec.mark_disks()?;
+    exec.learn_boots()?;
     for op in ops {
         exec.execute_op(op)?;
     }

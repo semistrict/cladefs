@@ -5,7 +5,7 @@
 //! Exercise the workload and its oracle with no daemon or simulator linked.
 
 use cladefs_model::coverage_guards::{SimCellKind, SimCommit, SimFsync};
-use cladefs_model::model::{BlockSpec, Crash};
+use cladefs_model::model::BlockSpec;
 use cladefs_model::{CellModel, ClusterModel, Schedule, SeedProfile, corpus, tape};
 use extent_device::ExtentId;
 
@@ -34,8 +34,6 @@ fn an_old_log_can_return_until_a_later_owner_uploads_a_change() {
     cell.commit_acknowledged(SimCommit::Uploaded);
     cell.free_acknowledged(extent, SimCommit::Ordered);
     cluster.cells.push(cell);
-    cluster.on_host_crash(1, Crash::PowerLost, 0);
-    cluster.on_host_restart(1);
     for changed in [false, true] {
         let mut taken = cluster.cells[0].clone();
         taken.taken(2, 2, false);

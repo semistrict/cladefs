@@ -4,8 +4,7 @@
 
 //! cladefs: the upload of what cells that nobody has open have on this host's disks alone
 //! ([`local_cell::Host::unattended`]): a cell a hand-over brought, whose source hadn't uploaded its
-//! last commits; one found on a disk at boot, as a crash or a drain cut short left it; one whose
-//! uploader stopped before it was done. An open cell's uploader sees to its commits; these no guest
+//! last commits; one whose uploader stopped before it was done. An open cell's uploader sees to its commits; these no guest
 //! may ever open here again, and the disk may go with the host's next drain.
 //!
 //! One task of the daemon's ([`run`]) sees to them all, a few at a time, the one due longest first,
@@ -43,9 +42,9 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-/// How long a cell is left to whoever may be about to open it, as a VM that moved here with it is,
-/// or one reconnecting to a daemon that restarted: a take of the cell before that guest's costs the
-/// guest another write of the head, which a bucket may allow one of a second.
+/// How long a cell is left to whoever may be about to open it, as a VM that moved here with it is: a
+/// take of the cell before that guest's costs the guest another write of the head, which a bucket
+/// may allow one of a second.
 const GUEST_FIRST: Duration = Duration::from_secs(1);
 
 /// How long a cell closed for a hand-over is left to it: longer than whoever moves its VM takes to
@@ -141,11 +140,10 @@ pub(crate) async fn finish(d: &Arc<Daemon>) {
 }
 
 /// Whether every cell of `d`'s that a hand-over closed or brought is known to be here or not, as its
-/// head says by now, and every disk that can be is listed. A cell offered is its target's to upload
+/// head says by now. A cell offered is its target's to upload
 /// once it moved, and one staged is this host's.
 async fn settled(d: &Arc<Daemon>, final_pass: bool) -> bool {
     let Some(pool) = d.disk_pool() else { return true };
-    pool.list_rest().await;
     let unsettled = || -> Vec<CellId> {
         let unattended = d.host.local().unattended().into_iter();
         let handed = |state| matches!(state, Some(CopyState::Offered | CopyState::Staged));
@@ -157,7 +155,7 @@ async fn settled(d: &Arc<Daemon>, final_pass: bool) -> bool {
     } else {
         copies::sweep_each(d, unsettled()).await;
     }
-    unsettled().is_empty() && !pool.unlisted()
+    unsettled().is_empty()
 }
 
 /// What the task hears of.

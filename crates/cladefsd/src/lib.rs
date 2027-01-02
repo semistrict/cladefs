@@ -120,6 +120,7 @@ daemon_surfaces! {
 }
 
 mod boot;
+mod boot_dir;
 pub mod cells;
 mod copies;
 pub(crate) mod peer_wal;

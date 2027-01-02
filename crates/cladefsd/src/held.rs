@@ -2,12 +2,13 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! cladefs: what a daemon holds in memory that mirrors what it keeps durable, read at one instant
-//! (board 15001): what the madsim world's reopening compares with what a daemon started afresh on
-//! a copy of the same host's disk and bucket computes again (`tests/madsim/reopen.rs`, doc-24's
-//! "Reopening anywhere"). A daemon's state recomputed from storage is the state it holds, or one of
-//! them is wrong: an error, retry or resume path left memory differing from what is stored, which
-//! a restart, or the daemon's own next read of it, turns into another state.
+//! cladefs: what a daemon holds in memory that mirrors what the bucket and its part cache keep, read
+//! at one instant (board 15001): what the madsim world's reopening compares with what a daemon
+//! started afresh on a copy of the same host's disk and bucket computes again
+//! (`tests/madsim/reopen.rs`, doc-24's "Reopening anywhere"). A daemon's state recomputed from
+//! storage is the state it holds, or one of them is wrong: an error, retry or resume path left
+//! memory differing from what is stored, which a restart, or the daemon's own next read of it, turns
+//! into another state.
 //!
 //! Each read here is synchronous, awaiting nothing, so that the state a test reads and the disk
 //! and bucket it copies beside it are of one instant: madsim runs no other task between. What can
@@ -31,10 +32,6 @@ pub struct Held {
     /// failure fails its cell, as `local_cell` has it), with why: their VM processes' to open again,
     /// as a daemon started afresh opens them.
     pub failed: BTreeMap<CellId, String>,
-    /// The directories of every cell it has open, by any: written, kept open for forks, closing.
-    /// Those of cells at versions are its own, volatile, which a daemon started afresh makes again
-    /// as forks ask, and removes at its start meanwhile.
-    pub open: BTreeSet<PathBuf>,
     /// What its part cache keeps, if it has one.
     pub part_cache: Option<bucket_cell::cache::Holdings>,
     /// What its part cache kept as it opened, if it has one: what it found on the disk after
@@ -89,9 +86,6 @@ impl Daemon {
                 Err(why) => drop(failed.insert(open.cell(), why)),
             }
         }
-        // A cell is keyed by its directory; one kept is no instance of the table's.
-        let instances = self.table.instances().into_iter().map(|(key, _)| key);
-        let open = instances.chain(self.table.kept_keys()).collect();
         let cache = crate::storage::opened_cache(self);
         let part_cache = cache.as_ref().map(|cache| cache.holdings());
         let part_cache_opened = cache.as_ref().map(|cache| cache.opened_holdings().clone());
@@ -100,7 +94,7 @@ impl Daemon {
         let shredded_cells = cladefs_core::bucket::shredded_cells_on(&self.host);
         // In order, as a test reads them: the simulation's runs the same, whatever a map's hasher.
         keks.sort_by_key(|&(cell, generation, _)| (cell, generation));
-        Held { cells, failed, open, part_cache, part_cache_opened, keks, shredded_cells }
+        Held { cells, failed, part_cache, part_cache_opened, keks, shredded_cells }
     }
 
     /// What it holds of `open`, the cell at `path`: why not, if the cell failed.
@@ -166,22 +160,5 @@ impl Daemon {
         let bucket = crate::storage::daemon_bucket_on(self).map_err(|errno| errno.to_string())?;
         let head = bucket_cell::head::get(&*bucket, cell).await.map_err(|err| err.to_string())?;
         Ok(head.is_some_and(|head| head.shredded))
-    }
-
-    /// cladefs: whether `cell`'s head in the daemon's bucket is a local fork's being made, live
-    /// (not ended, `Made::Forking`, claimed by its maker: epoch past 0, as a restore's of the
-    /// bucket's path is not) at the placement `token`: what `madsim::reopen` refuses to excuse a
-    /// fresh daemon's `ENOENT` for, as an opening there of that placement finishes its making
-    /// (board 17659).
-    pub async fn head_being_made(
-        self: &Arc<Self>,
-        cell: CellId,
-        token: u64,
-    ) -> Result<bool, String> {
-        let bucket = crate::storage::daemon_bucket_on(self).map_err(|errno| errno.to_string())?;
-        let head = bucket_cell::head::get(&*bucket, cell).await.map_err(|err| err.to_string())?;
-        Ok(head.is_some_and(|head| {
-            !head.deleted() && head.forking().is_some() && head.epoch != 0 && head.token == token
-        }))
     }
 }

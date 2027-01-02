@@ -494,7 +494,6 @@ pub(crate) async fn finish(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result
     // Under the lock that an offer and a move of the cell hold to their end.
     let _taking = target::taking_cancelable(d, p.cell).await.map_err(errno)?;
     let pool = pool(d)?;
-    pool.list_rest().await;
     if bucket_cell::buggify!(0.25) {
         return Err(Status::unavailable("buggify: the hand-over isn't finished"));
     }
@@ -505,7 +504,7 @@ pub(crate) async fn finish(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result
         .ok_or_else(|| errno(Errno::ECONNABORTED))?
         .map_err(failed)?
         .filter(|head| !head.deleted());
-    let (copies, whole) = pool.look(p.cell);
+    let copies = pool.copies(p.cell);
     let named =
         |copy: &CellCopy| head.as_ref().is_some_and(|head| head.copy == Some(copy_at(&copy.path)));
     let mut gave = false;
@@ -533,10 +532,6 @@ pub(crate) async fn finish(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result
         copies::remove(d, pool, p.cell, &copy.path).await.map_err(errno)?;
         gave = true;
     }
-    if !whole {
-        let said = format!("cell {} may have left a copy on a disk that can't be read", p.cell);
-        return Err(saying(Errno::EIO, said));
-    }
     let stays = head.as_ref().is_some_and(|head| p.at_source(head) || p.at_source_token(head));
     let unmarked = copies.iter().any(|copy| copy.state == CopyState::Cell);
     if !gave && (stays || unmarked || copies.iter().any(named)) {
@@ -560,76 +555,48 @@ pub(crate) async fn abort(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<
             TakenBack::Kept => Ok(()),
             // Never offered here, or moved, or its marker went since: its head alone knows.
             TakenBack::NoOffer(looked) => {
-                #[cfg(madsim)]
-                d.migrations.fault.hold_while(super::TargetFault::AbortLooked).await;
                 if bucket_cell::buggify!(0.25) {
                     bucket_cell::buggify::hold(ABORT_HOLD).await;
                 }
-                let head = cladefs_core::caller::until_gone(head::get(&*b, p.cell))
-                    .await
-                    .ok_or_else(|| errno(Errno::ECONNABORTED))?
-                    .map_err(failed)?;
-                match head.filter(|head| !head.deleted()) {
-                    None => Err(saying(
-                        Errno::ENOENT,
-                        format!("cell {} was deleted, or never made", p.cell),
-                    )),
-                    Some(head) => {
-                        let here = incarnation(d);
-                        match looked.left(&p, &head, here) {
-                            Some(false) if p.at_source(&head) && !p.may_be_from(here) => {
-                                // The source rebooted (fresh boot_id) or lost its disk, so
-                                // `take_back` had no local `OFFERED` marker to withdraw. Fence any
-                                // live offer in the bucket before acknowledging the abort so an
-                                // in-flight target cannot still commit the move after we return OK.
-                                if let Ok(offer) = Offer::of(&head) {
-                                    match head::handover::withdraw(&*b, p.cell, &offer)
-                                        .await
-                                        .map_err(failed)?
-                                    {
-                                        head::handover::Withdrawn::Kept(_) => Ok(()),
-                                        head::handover::Withdrawn::Left(Some(now))
-                                            if !now.deleted() =>
-                                        {
-                                            match looked.left(&p, &now, here) {
-                                                Some(false) => Ok(()),
-                                                Some(true) => Err(errno(Errno::EEXIST)),
-                                                None => Err(saying(
-                                                    Errno::EIO,
-                                                    format!(
-                                                        "cell {} may be on a disk that can't be \
-                                                         read, so not aborted",
-                                                        p.cell
-                                                    ),
-                                                )),
-                                            }
-                                        }
-                                        head::handover::Withdrawn::Left(_) => Err(saying(
-                                            Errno::ENOENT,
-                                            format!("cell {} was deleted, or never made", p.cell),
-                                        )),
-                                    }
-                                } else {
-                                    Ok(())
-                                }
-                            }
-                            Some(false) => Ok(()),
-                            Some(true) => Err(errno(Errno::EEXIST)),
-                            None => Err(saying(
-                                Errno::EIO,
-                                format!(
-                                    "cell {} may be on a disk that can't be read, so not aborted",
-                                    p.cell
-                                ),
-                            )),
-                        }
-                    }
-                }
+                by_its_head(&b, &p, &looked).await
             }
         }
     };
     sweep(d, p.cell).await;
     kept
+}
+
+/// What an abort of `p` answers with no offer of it standing in the directories `looked` at: what
+/// the cell's head says, which has the cell moved, deleted, or at its source still.
+///
+/// An ephemeral one whose source's daemon is gone has no one else to end the offer: a move of it
+/// under way is refused from here on. A persistent one's ends by the source's next opening of it,
+/// which writes the head; written here, it would fence a source that has it open again.
+async fn by_its_head(b: &ObjectBucket, p: &Plan, looked: &Looked) -> Result<(), Status> {
+    let kept_at = |head: Option<Head>| match head.filter(|head| !head.deleted()) {
+        None => {
+            let said = format!("cell {} was deleted, or never made", p.cell);
+            Err(saying(Errno::ENOENT, said))
+        }
+        Some(head) if looked.left(p, &head) => Err(errno(Errno::EEXIST)),
+        Some(head) => Ok(head),
+    };
+    let head = cladefs_core::caller::until_gone(head::get(b, p.cell))
+        .await
+        .ok_or_else(|| errno(Errno::ECONNABORTED))?
+        .map_err(failed)?;
+    let head = kept_at(head)?;
+    if !p.is_ephemeral() || !p.at_source(&head) || looked.has(&head) {
+        return Ok(());
+    }
+    let Ok(offer) = Offer::of(&head) else {
+        // In no directory, so offered by none.
+        return Ok(());
+    };
+    match head::handover::withdraw(b, p.cell, &offer).await.map_err(failed)? {
+        head::handover::Withdrawn::Kept(_) => Ok(()),
+        head::handover::Withdrawn::Left(now) => kept_at(now).map(drop),
+    }
 }
 
 /// What [`take_back`] found.
@@ -640,22 +607,18 @@ enum TakenBack {
     NoOffer(Looked),
 }
 
-/// The directories of a cell that a look for its offer went over, as they were known when it began:
-/// one found since, its disk back, was not looked at.
-struct Looked {
-    copies: Vec<CellCopy>,
-    /// Whether every disk was listed by then.
-    whole: bool,
-    /// Whether an offer was found whose cell had left by then.
-    spent: bool,
-}
+/// The directories of a cell that a look for its offer went over.
+struct Looked(Vec<CellCopy>);
 
 impl Looked {
+    /// Whether one of them is the cell, as its `head` says.
+    fn has(&self, head: &Head) -> bool {
+        self.0.iter().any(|copy| head.copy == Some(copy_at(&copy.path)))
+    }
+
     /// Whether the cell of `p` left the plan's source, as its live `head` says: by the plan, or by
-    /// another move before or since. `None` if a disk that was out, on this host of the incarnation
-    /// `here`, may have it.
-    fn left(&self, p: &Plan, head: &Head, here: u64) -> Option<bool> {
-        let named = |copy: &CellCopy| head.copy == Some(copy_at(&copy.path));
+    /// another move before or since.
+    fn left(&self, p: &Plan, head: &Head) -> bool {
         let moved_persistent = matches!(
             p.mode,
             Mode::Persistent { target_token, .. }
@@ -665,34 +628,27 @@ impl Looked {
                             && head.copy.is_some_and(|copy| p.is_copy(copy))))
         );
         if p.at_target(head) || moved_persistent {
-            return Some(true);
+            return true;
         }
-        if self.copies.iter().any(named) {
-            // On this host: for an ephemeral cell, `head.ephemeral_owner` alone determines
-            // whether it is still at the plan's `source_inc` (even if a prior boot's directory
-            // remains on this disk); for a persistent cell (not matched by `at_target` /
-            // `moved_persistent` above), holding the named copy means it stayed at its source.
-            return Some(match p.mode {
+        if self.has(head) {
+            // On this host: an ephemeral one is at its source if that is this host; a persistent
+            // one, which didn't move as found above, stayed.
+            return match p.mode {
                 Mode::Ephemeral { .. } => !p.at_source(head),
                 Mode::Persistent { .. } => false,
-            });
+            };
         }
-        match (p.at_source(head), head.ephemeral_owner) {
-            (true, _) if !p.may_be_from(here) => Some(false),
+        if p.at_source(head) {
+            return false;
+        }
+        match head.ephemeral_owner {
             // Its source opened it again since, which ended the offer.
-            (false, _) if p.at_source_token(head) => Some(false),
-            (false, Some(owner)) => {
-                let still_at_source = matches!(
-                    p.mode,
-                    Mode::Ephemeral { source_inc, .. } if owner == source_inc
-                );
-                Some(!still_at_source)
+            _ if p.at_source_token(head) => false,
+            Some(owner) => {
+                !matches!(p.mode, Mode::Ephemeral { source_inc, .. } if owner == source_inc)
             }
-            // The directory that the head names was not looked at. Its move may land yet, whatever
-            // another says: the cell may have come back, and the same plan been asked again.
-            (true, _) => self.whole.then_some(false),
             // Persistent, at another token since: tokens never go back, so the plan's move can't land.
-            (false, None) => (self.whole || self.spent).then_some(true),
+            None => true,
         }
     }
 }
@@ -701,9 +657,7 @@ impl Looked {
 /// held.
 async fn take_back(d: &Arc<Daemon>, cell: CellId, plan: &[u8; 32]) -> Result<TakenBack, Status> {
     let pool = pool(d)?;
-    pool.list_rest().await;
-    let (copies, whole) = pool.look(cell);
-    let mut spent = false;
+    let copies = pool.copies(cell);
     for CellCopy { path, state } in &copies {
         if *state != CopyState::Offered {
             continue;
@@ -716,10 +670,8 @@ async fn take_back(d: &Arc<Daemon>, cell: CellId, plan: &[u8; 32]) -> Result<Tak
         if copies::take_back(d, cell, path, &said).await.map_err(errno)?.is_some() {
             return Ok(TakenBack::Kept);
         }
-        // The cell left this directory, and may be in another here since, offered again.
-        spent = true;
     }
-    Ok(TakenBack::NoOffer(Looked { copies, whole, spent }))
+    Ok(TakenBack::NoOffer(Looked(copies)))
 }
 
 /// Sweeps `cell`'s directories here ([`copies::sweep`]): what fails is left for the next sweep of
@@ -1069,7 +1021,6 @@ async fn accept(d: &Arc<Daemon>, p: &Plan, peer: &str, coming: &Coming) -> Resul
     }
     let b = daemon_bucket_on(d).map_err(errno)?;
     let pool = pool(d)?;
-    pool.list_rest().await;
     let _taking = target::taking(d, p.cell).await;
     let _reservation = pool.reserve_cell(p.cell).map_err(errno)?;
     let mut counts = Counts::default();

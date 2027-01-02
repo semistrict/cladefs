@@ -3,13 +3,12 @@
 // found in the LICENSE file.
 
 //! cladefs: every commit a host holds that the bucket lacks is uploaded, whether or not a guest opens
-//! its cell there (boards 20186, 19969): of a cell a hand-over moved in, and of one the daemon
-//! found on its disks as it booted. A host's disk goes with its pod, so a drain that answers Ok
-//! says that every commit is in the bucket: each scene here drops the disk then, and reads all that
-//! was answered on another host.
+//! its cell there (boards 20186, 19969), as of a cell a hand-over moved in. What a host has of its
+//! cells goes with its daemon, so a drain that answers Ok says that every commit is in the bucket:
+//! each scene here drops the host then, and reads all that was answered on another.
 //!
 //! The bucket is out of reach as the last commits are made, so that no host can have uploaded them
-//! before the move or the crash.
+//! before the move.
 
 use super::cold_base::wan_world;
 use super::post_copy::{arm, made_cell, quiesce_at, receive_cell_at, serving, start_at};
@@ -275,16 +274,6 @@ impl Scene {
         node.spawn(async move { daemon.drain(most).await }).await
     }
 
-    /// `host`'s daemon alone is killed, its kernel and so what it wrote staying, and another starts:
-    /// a Wal cell's log is never synced there, and a loss of power beside its backup peer's is two.
-    async fn restarts_its_daemon(&self, host: u8) {
-        let node = self.node(host).id();
-        node_local::kill_now(node);
-        host_fs::copy_disk(node, node);
-        restart_host(node).await;
-        self.serves(host).await;
-    }
-
     /// `host` goes, and its disk with it.
     async fn gone(&self, host: u8) {
         let node = self.node(host).id();
@@ -387,126 +376,31 @@ async fn a_moved_cell_is_uploaded_unasked(level: FsyncLevel) {
 }
 of_each_level!(a_moved_cell_is_uploaded_unasked);
 
-/// Cells whose host lost its power with commits not uploaded, and that nothing opens once it is
-/// back: uploaded by themselves, or by its next drain. One the bucket has whole is not taken again.
-async fn a_drain_uploads_what_a_boot_found(level: FsyncLevel) {
-    let scene = Scene::new(3).await;
-    let whole = made_cell(&scene.manager, CellKind::Disk, level).await;
-    let mut whole = Written { cell: whole, level, blocks: BTreeMap::new() };
-    let writing = async move {
-        let guest = guest().await;
-        guest.open_cell(whole.id()).await.unwrap();
-        write(&guest, &mut whole, 3).await;
-        guest.close();
-        whole
-    };
-    let whole = scene.node(SOURCE).spawn(writing).await.unwrap();
-    scene.uploaded(SOURCE, &whole).await;
-    let (cells, guests): (Vec<_>, Vec<_>) = scene.writing(level, 3).await.into_iter().unzip();
-    // Past the flush of the last commits, which a loss of power takes else.
-    madsim::time::sleep(Duration::from_secs(2)).await;
-    kill_down(scene.node(SOURCE).id()).await;
-    drop(guests);
-    scene.gate.set(Odds::NONE);
-    let before = scene.head(&whole).await;
-    node_local::start(scene.node(SOURCE).id());
-    scene.serves(SOURCE).await;
-    if madsim::rand::random() {
-        for cell in &cells {
-            scene.uploaded(SOURCE, cell).await;
-        }
-    }
-    scene.drained(SOURCE, DRAIN).await.unwrap();
-    assert_eq!(scene.head(&whole).await, before, "taken again with nothing to upload");
-    scene.gone(SOURCE).await;
-    for cell in cells.iter().chain([&whole]) {
-        scene.found_by(3, cell).await;
-    }
-}
-of_each_level!(a_drain_uploads_what_a_boot_found);
-
-/// Cells of `level` that the source's guest wrote, and its power went with their last commits not
-/// uploaded: down, with the bucket out of reach.
-async fn lost_its_power(scene: &Scene, level: FsyncLevel) -> Written {
-    let (cell, guest) = scene.writing(level, 1).await.remove(0);
-    // Past the flush of the last commits, which a loss of power takes else.
-    madsim::time::sleep(Duration::from_secs(2)).await;
-    kill_down(scene.node(SOURCE).id()).await;
-    drop(guest);
-    cell
-}
-
-/// SIGTERM as the daemon boots, its disks not open yet, or its uploads not begun: it exits 0 only
-/// with every commit that the boot finds uploaded.
-async fn a_drain_waits_for_the_boot_under_way(level: FsyncLevel) {
-    let scene = Scene::new(3).await;
-    let cell = lost_its_power(&scene, level).await;
-    scene.gate.set(Odds::NONE);
-    node_local::start(scene.node(SOURCE).id());
-    a_while(Duration::from_millis(300)).await;
-    scene.drained_whatever_its_boot(SOURCE, DRAIN).await.unwrap().unwrap();
-    scene.gone(SOURCE).await;
-    scene.found_by(3, &cell).await;
-}
-of_each_level!(a_drain_waits_for_the_boot_under_way);
-
-/// The same with the bucket out of reach, so that the boot never comes to open the disks: the drain
-/// says so, and the next daemon on them uploads what is there.
-async fn a_drain_vouches_for_no_disk_its_boot_never_opened(level: FsyncLevel) {
-    let scene = Scene::new(3).await;
-    let cell = lost_its_power(&scene, level).await;
-    node_local::start(scene.node(SOURCE).id());
-    a_while(Duration::from_millis(300)).await;
-    let drained = scene.drained_whatever_its_boot(SOURCE, Duration::from_secs(20)).await;
-    assert!(!matches!(drained, Ok(Ok(()))), "a drain that vouched for a disk not open");
-    scene.gate.set(Odds::NONE);
-    restart_host(scene.node(SOURCE).id()).await;
-    scene.serves(SOURCE).await;
-    scene.retired(SOURCE).await;
-    scene.found_by(3, &cell).await;
-}
-of_each_level!(a_drain_vouches_for_no_disk_its_boot_never_opened);
-
-/// SIGTERM as the daemon boots, its bucket out of reach and its disk hung: the drain ends within its
-/// bound all the same, and says that it doesn't know what is there.
+/// SIGTERM as the daemon boots, the bucket out of reach and its disk hung or not: it has no commit
+/// of any cell's, whatever the daemon before it left, and ends within its bound.
 #[madsim::test]
-async fn a_hung_disk_holds_no_drain_past_its_bound() {
+async fn a_drain_amid_a_boot_leaves_no_commit() {
     let scene = Scene::new(3).await;
-    let _cell = lost_its_power(&scene, FsyncLevel::Ordered).await;
+    let (_cell, guest) = scene.writing(FsyncLevel::Ordered, 1).await.remove(0);
     let node = scene.node(SOURCE).id();
+    kill_down(node).await;
+    drop(guest);
     node_local::start(node);
     a_while(Duration::from_millis(300)).await;
-    host_fs::faults::stall_disk(node, &scene.roots[0]);
+    let hung = madsim::rand::random();
+    if hung {
+        host_fs::faults::stall_disk(node, &scene.roots[0]);
+    }
     // Less than the boot tries for, whose failure would end the daemon, and its drain with it.
     let most = Duration::from_secs(3);
     let drained = within(most * 2, scene.drained_whatever_its_boot(SOURCE, most)).await;
-    host_fs::faults::unstall_disk(node, &scene.roots[0]);
-    let drained = drained.unwrap_or_else(|bound| panic!("the drain hung with the disk: {bound}"));
-    let left = drained.expect("the boot failed first").unwrap_err();
-    assert_eq!(left.disks, 1, "{left}");
-}
-
-/// A cell that another host took while its own was down is that host's: what the first finds on its
-/// disk of it isn't uploaded over it, nor holds up its drain.
-#[madsim::test]
-async fn a_boot_takes_no_cell_back() {
-    let scene = Scene::new(3).await;
-    let (mut cell, guest) = scene.writing(FsyncLevel::Ordered, 1).await.remove(0);
-    madsim::time::sleep(Duration::from_secs(2)).await;
-    kill_down(scene.node(SOURCE).id()).await;
-    drop(guest);
-    scene.gate.set(Odds::NONE);
-    // All that is sure to have reached the bucket: its first block.
-    cell.blocks = cell.blocks.into_iter().take(1).collect();
-    scene.found_by(2, &cell).await;
-    let taken = scene.head(&cell).await;
-    node_local::start(scene.node(SOURCE).id());
-    scene.serves(SOURCE).await;
-    a_while(Duration::from_secs(5)).await;
-    scene.drained(SOURCE, DRAIN).await.unwrap();
-    let after = scene.head(&cell).await;
-    assert_eq!((after.epoch, after.copy, after.token), (taken.epoch, taken.copy, taken.token));
-    scene.has(2, &cell).await;
+    if hung {
+        host_fs::faults::unstall_disk(node, &scene.roots[0]);
+    }
+    let drained = drained.unwrap_or_else(|bound| panic!("the drain hung with the boot: {bound}"));
+    if let Err(left) = drained.expect("the boot failed first") {
+        assert_eq!((left.unuploaded, left.lost), (0, 0), "{left}");
+    }
 }
 
 /// The backup peer of `cell`, and the two other hosts of the four that aren't its source.
@@ -559,9 +453,9 @@ async fn a_moved_cells_backup_peer_can_drain() {
 
 /// A backup peer that drains takes the cell of a writer that closed it, to upload what it has, and
 /// goes with its disk amid that, or once it is done: the cell is the writer's host's still, whose
-/// drain uploads it. A daemon that restarted there doesn't know that its log is whole (board 20242),
-/// and says that it left the cell, until its operator says that the peer is lost.
-async fn a_backup_peer_that_uploads_takes_no_cell_away(restarted: bool) {
+/// drain uploads it.
+#[madsim::test]
+async fn a_backup_peer_that_uploads_leaves_the_cell_to_its_host() {
     let scene = Scene::new(4).await;
     let (cell, plan) = scene.closed(FsyncLevel::Wal).await;
     let (backup, [_, reader]) = around(&scene, &cell).await;
@@ -575,27 +469,8 @@ async fn a_backup_peer_that_uploads_takes_no_cell_away(restarted: bool) {
     a_while(Duration::from_millis(20)).await;
     scene.gone(backup).await;
     drop(draining);
-    if restarted {
-        scene.restarts_its_daemon(SOURCE).await;
-        if let Some(lost) = scene.head(&cell).await.wal_peer {
-            let left = scene.drained(SOURCE, Duration::from_secs(20)).await.unwrap_err();
-            assert_eq!(left.unuploaded, 1, "{left}");
-            bucket_cell::wal_loss::declare(&*scene.bucket, lost.incarnation, "").await.unwrap();
-            scene.restarts_its_daemon(SOURCE).await;
-        }
-    }
     scene.retired(SOURCE).await;
     scene.found_by(reader, &cell).await;
-}
-
-#[madsim::test]
-async fn a_backup_peer_that_uploads_leaves_the_cell_to_its_host() {
-    a_backup_peer_that_uploads_takes_no_cell_away(false).await;
-}
-
-#[madsim::test]
-async fn a_backup_peer_that_uploads_leaves_the_cell_to_a_restarted_host() {
-    a_backup_peer_that_uploads_takes_no_cell_away(true).await;
 }
 
 /// Regression test for review rev_Hd1h0vIN4DzcIBd- (#1/#4): if a backup peer's orphan self-drain
@@ -656,34 +531,6 @@ async fn a_moved_cell_and_its_backup_peer_can_drain_together() {
     scene.found_by(reader, &cell).await;
 }
 
-/// A cell that moved to its own backup peer, whose daemon restarts amid its upload, which took the
-/// cell: nobody has that peer's part of the log any more, nor does the next daemon know that it needs
-/// none, until the hand-over is asked for again and the source's word comes with it.
-#[madsim::test]
-async fn a_move_asked_again_says_that_the_log_is_whole() {
-    // A request at a time, so that the upload is caught between its take and its end.
-    let (bucket, gate, _) = world_spaced(Duration::from_millis(10));
-    let scene = Scene::of(4, Kept::peer_wal(4), (bucket, gate)).await;
-    let (cell, plan) = scene.closed(FsyncLevel::Wal).await;
-    let (target, [reader, _]) = around(&scene, &cell).await;
-    let offered = scene.offered(plan, SOURCE).await;
-    // The move writes the head once, and the upload's take once more.
-    let taken = offered.offers[0].swaps + 2;
-    scene.received(offered.clone(), target).await;
-    let bound = Bound::new(UPLOADED_WITHIN);
-    while scene.head(&cell).await.swaps < taken {
-        assert!(!bound.passed(), "the target took no cell: {bound}");
-        madsim::time::sleep(Duration::from_millis(1)).await;
-    }
-    scene.gate.set(OUT);
-    restart_host(scene.node(target).id()).await;
-    scene.gate.set(Odds::NONE);
-    scene.serves(target).await;
-    scene.received(offered, target).await;
-    scene.retired(target).await;
-    scene.found_by(reader, &cell).await;
-}
-
 /// A guest that opens a cell just moved, whatever its upload is at, neither waits for that nor is
 /// refused.
 async fn a_guest_opens_a_moved_cell_through_its_upload(level: FsyncLevel) {
@@ -729,7 +576,7 @@ async fn an_outage_leaves_no_moved_cell_behind(level: FsyncLevel) {
 of_each_level!(an_outage_leaves_no_moved_cell_behind);
 
 /// The same, and the daemon drains meanwhile: it exits 0 with the cell uploaded, or says that it
-/// isn't, and the next daemon on that disk uploads it.
+/// isn't.
 async fn a_drain_in_an_outage_says_what_it_left(level: FsyncLevel) {
     let scene = Scene::new(3).await;
     let (cell, plan) = scene.closed(level).await;
@@ -744,20 +591,7 @@ async fn a_drain_in_an_outage_says_what_it_left(level: FsyncLevel) {
             assert_eq!(left.peer_wal_replicas, 1, "{left}");
         } else {
             assert_eq!(left.unuploaded, 1, "{left}");
-            restart_host(scene.node(2).id()).await;
-            scene.gate.set(Odds::NONE);
-            scene.serves(2).await;
-            // Board 20242: a target that was the cell's backup peer too forgot both with its restart, that
-            // its log is whole and what it kept as the peer. The way out until then: its operator's word
-            // that the peer is lost, and nothing of the cell is, as the log goes on from there.
-            if let Some(backup) = scene.head(&cell).await.wal_peer
-                && backup.addr == peer(2).to_string()
-            {
-                bucket_cell::wal_loss::declare(&*scene.bucket, backup.incarnation, "")
-                    .await
-                    .unwrap();
-            }
-            scene.uploaded(2, &cell).await;
+            return;
         }
     }
     scene.gate.set(Odds::NONE);
@@ -799,8 +633,7 @@ async fn a_cell_given_up_moves_by_another_plan(level: FsyncLevel) {
 }
 of_each_level!(a_cell_given_up_moves_by_another_plan);
 
-/// A move that landed, its target stopped before it noted that: its drain asks the cell's head, as
-/// the drain of the next daemon there does.
+/// A move that landed, its target cut short before it noted that: its drain asks the cell's head.
 async fn a_drain_uploads_what_moved_unheard(level: FsyncLevel) {
     let scene = Scene::new(3).await;
     let (cell, plan) = scene.closed(level).await;
@@ -808,42 +641,10 @@ async fn a_drain_uploads_what_moved_unheard(level: FsyncLevel) {
     arm(&scene.node(2), Some(TargetFault::AfterAccept)).await;
     let moved = async move { receive_cell_at(2, offered).await };
     scene.manager.spawn(moved).await.unwrap().unwrap_err();
-    // Board 20242: a daemon that restarted needs the backup peer of a Wal cell, which it may be.
-    if level == FsyncLevel::Ordered && madsim::rand::random() {
-        restart_host(scene.node(2).id()).await;
-        scene.serves(2).await;
-    }
     scene.retired(2).await;
     scene.found_by(3, &cell).await;
 }
 of_each_level!(a_drain_uploads_what_moved_unheard);
-
-/// A daemon that booted without one of its disks can't say what is there, whether or not that is the
-/// one with commits of its cell's: its drain says so, and the next daemon with the disk uploads them.
-#[madsim::test]
-async fn a_drain_vouches_for_no_disk_it_never_saw() {
-    let kept = Kept { extra_rw_disks: 1, ..Kept::peer_wal(3) };
-    let scene = Scene::of(3, kept, world()).await;
-    let (cell, guest) = scene.writing(FsyncLevel::Ordered, 1).await.remove(0);
-    // Past the flush of the last commits, which a loss of power takes else.
-    madsim::time::sleep(Duration::from_secs(2)).await;
-    let node = scene.node(SOURCE).id();
-    kill_down(node).await;
-    drop(guest);
-    scene.gate.set(Odds::NONE);
-    let disk = if madsim::rand::random() { "disk0" } else { "disk1" };
-    let disk = scene.roots[0].join(disk);
-    host_fs::faults::kill_disk(node, &disk);
-    node_local::start(node);
-    scene.serves(SOURCE).await;
-    let left = scene.drained(SOURCE, Duration::from_secs(20)).await.unwrap_err();
-    assert_eq!(left.disks, 1, "{left}");
-    host_fs::faults::revive_disk(node, &disk);
-    restart_host(node).await;
-    scene.serves(SOURCE).await;
-    scene.retired(SOURCE).await;
-    scene.found_by(3, &cell).await;
-}
 
 /// A cell moved as soon as it was made: its source took it and never wrote to it, so that its head
 /// is as a take under way leaves it. A drain doesn't wait for that take to end, which it never does.
@@ -910,73 +711,6 @@ async fn a_guest_closes_a_moved_cell_as_its_upload_is_due(level: FsyncLevel) {
     scene.has(3, &cell).await;
 }
 of_each_level!(a_guest_closes_a_moved_cell_as_its_upload_is_due);
-
-/// The disks under many cells found at boot are full, more of them than are uploaded at once: none
-/// opens for its upload, and they keep no other cell from being uploaded.
-#[madsim::test]
-async fn full_disks_hold_up_no_other_cell() {
-    let scene = Scene::new(2).await;
-    let (cells, guests): (Vec<_>, Vec<_>) =
-        scene.writing(FsyncLevel::Ordered, 40).await.into_iter().unzip();
-    let ids: Vec<_> = cells.iter().map(Written::id).collect();
-    let at = async move {
-        let daemon = serving().await;
-        ids.into_iter().map(|id| host_fs::may_block(|| daemon.cell_path(id)).unwrap()).collect()
-    };
-    let mut full: Vec<PathBuf> = scene.node(SOURCE).spawn(at).await.unwrap();
-    // Past the flush of the last commits, which a loss of power takes else.
-    madsim::time::sleep(Duration::from_secs(2)).await;
-    let node = scene.node(SOURCE).id();
-    kill_down(node).await;
-    drop(guests);
-    scene.gate.set(Odds::NONE);
-    let spared = madsim::rand::random::<usize>() % cells.len();
-    full.swap_remove(spared);
-    for path in &full {
-        host_fs::faults::fill_disk(node, path);
-    }
-    node_local::start(node);
-    scene.serves(SOURCE).await;
-    madsim::time::sleep(UPLOADED_WITHIN).await;
-    scene.gone(SOURCE).await;
-    scene.found_by(2, &cells[spared]).await;
-}
-
-/// A disk that could not be listed as the daemon booted, with no peers to serve, nor anybody to ask
-/// for its cells: listed once it can be, its cells are uploaded, by themselves or by a drain.
-#[madsim::test]
-async fn a_disk_listed_late_is_uploaded() {
-    let scene = Scene::of(2, Kept::NONE, world()).await;
-    let (cell, guest) = scene.writing(FsyncLevel::Ordered, 1).await.remove(0);
-    let id = cell.id();
-    let at = async move {
-        let daemon = serving().await;
-        host_fs::may_block(|| daemon.cell_path(id)).unwrap()
-    };
-    let path = scene.node(SOURCE).spawn(at).await.unwrap();
-    // Past the flush of the last commits, which a loss of power takes else.
-    madsim::time::sleep(Duration::from_secs(2)).await;
-    let node = scene.node(SOURCE).id();
-    kill_down(node).await;
-    drop(guest);
-    scene.gate.set(Odds::NONE);
-    let tenant = path.parent().unwrap();
-    host_fs::faults::kill_disk(node, tenant);
-    node_local::start(node);
-    scene.serves(SOURCE).await;
-    host_fs::faults::revive_disk(node, tenant);
-    if madsim::rand::random() {
-        // Longer than a quarter of the time a migration may idle, which is how often it is tried.
-        madsim::time::sleep(Duration::from_secs(120)).await;
-        scene.gone(SOURCE).await;
-    } else {
-        // About as the daemon lists it itself.
-        madsim::time::sleep(Duration::from_secs(74)).await;
-        a_while(Duration::from_secs(2)).await;
-        scene.retired(SOURCE).await;
-    }
-    scene.found_by(2, &cell).await;
-}
 
 /// Who may want a cell while what a move brought of it is uploaded.
 #[derive(Clone, Copy, PartialEq)]
@@ -1074,7 +808,7 @@ async fn a_foreign_placement_holds_up_no_drain() {
     let id = made_cell(&scene.manager, CellKind::Disk, FsyncLevel::Ordered).await;
     let mut cell = Written { cell: id, level: FsyncLevel::Ordered, blocks: BTreeMap::new() };
     // Give host 2 its own local directory for `cell`, then return the cell to `SOURCE` at a higher
-    // token and commit locally with the bucket out of reach before crashing `SOURCE`.
+    // token and commit there with the bucket out of reach before its guest closes it.
     let create_on_2 = CreateCellRequest {
         cell: cell.cell,
         token: Some(MADE + 1),
@@ -1098,7 +832,7 @@ async fn a_foreign_placement_holds_up_no_drain() {
         .unwrap();
     let gate = scene.gate.clone();
     let bucket = scene.bucket.clone();
-    let (cell, guest, source_copy) = scene
+    let (cell, source_copy) = scene
         .node(SOURCE)
         .spawn(async move {
             let guest = guest().await;
@@ -1108,13 +842,12 @@ async fn a_foreign_placement_holds_up_no_drain() {
             let source_copy = head::get(&*bucket, cell.id()).await.unwrap().unwrap().copy;
             gate.set(OUT);
             write(&guest, &mut cell, 2).await;
-            (cell, guest, source_copy)
+            guest.close();
+            (cell, source_copy)
         })
         .await
         .unwrap();
     assert!(source_copy.is_some());
-    kill_down(scene.node(SOURCE).id()).await;
-    drop(guest);
 
     // Host 2 fences `SOURCE` with `PlaceCell` at a higher token without opening the cell.
     scene.gate.set(Odds::NONE);
@@ -1129,9 +862,7 @@ async fn a_foreign_placement_holds_up_no_drain() {
     assert_eq!(fenced.token, MADE + 5);
     assert_ne!(fenced.copy, source_copy, "foreign PlaceCell must not keep the fenced host's copy");
 
-    // `SOURCE` restarts and drains cleanly within 3 s without retrying `ESTALE` or touching `head`.
-    node_local::start(scene.node(SOURCE).id());
-    scene.serves(SOURCE).await;
+    // `SOURCE` drains cleanly within 3 s without retrying `ESTALE` or touching `head`.
     scene
         .drained(SOURCE, Duration::from_secs(3))
         .await
@@ -1140,17 +871,14 @@ async fn a_foreign_placement_holds_up_no_drain() {
     assert_eq!((after.epoch, after.copy, after.token), (fenced.epoch, fenced.copy, fenced.token));
 }
 
-/// Placing the same restarted host's directory at a higher token keeps its `head.copy` so its
-/// drain still uploads the unuploaded commits that directory holds.
+/// Placing a host's own directory at a higher token keeps its `head.copy` so its drain still uploads
+/// the unuploaded commits that directory holds.
 #[madsim::test]
 async fn a_same_host_placement_still_uploads_on_drain() {
     let scene = Scene::new(3).await;
     bucket_cell::buggify::disable();
-    let cell = lost_its_power(&scene, FsyncLevel::Ordered).await;
-    scene.gate.set(Odds::NONE);
+    let (cell, _plan) = scene.closed(FsyncLevel::Ordered).await;
     let before_copy = scene.head(&cell).await.copy;
-    node_local::start(scene.node(SOURCE).id());
-    scene.serves(SOURCE).await;
     let place_same = PlaceCellRequest { cell: cell.cell, token: MADE + 5, ..Default::default() };
     scene
         .manager
@@ -1197,121 +925,6 @@ async fn transient_unattended_glitches_finish_within_drain_audit() {
     scene.gone(SOURCE).await;
     restore.await.unwrap();
     scene.found_by(2, &cell).await;
-}
-
-/// Board 20782: a local copy whose unuploaded WAL diverged from a trusted bucket head that still
-/// names this directory (`head.copy == Some(copies::at(path))` and `!head.mid_take()`) must be
-/// struck instead of retrying `ESTALE` forever during SIGTERM drain.
-#[madsim::test]
-async fn a_diverged_wal_under_named_head_drains_cleanly() {
-    let scene = Scene::new(3).await;
-    bucket_cell::buggify::disable();
-    let source_id = scene.node(SOURCE).id();
-    let saved_clean =
-        madsim::runtime::Handle::current().create_node().name("saved-clean").build().id();
-    let saved_diverged =
-        madsim::runtime::Handle::current().create_node().name("saved-diverged").build().id();
-
-    let cell = made_cell(&scene.manager, CellKind::Disk, FsyncLevel::Ordered).await;
-    let mut base = Written { cell, level: FsyncLevel::Ordered, blocks: BTreeMap::new() };
-    let (base, source_path) = scene
-        .node(SOURCE)
-        .spawn(async move {
-            let daemon = serving().await;
-            let guest = guest().await;
-            guest.open_cell(base.id()).await.unwrap();
-            write(&guest, &mut base, 1).await;
-            guest.commit(Commit::Uploaded).await.unwrap();
-            guest.close();
-            let path = host_fs::may_block(|| daemon.cell_path(base.id())).unwrap();
-            (base, path)
-        })
-        .await
-        .unwrap();
-    let source_copy = cladefs_core::copies::at(&source_path);
-    let initial = scene.head(&base).await;
-    assert_eq!(initial.copy, Some(source_copy));
-    assert!(!initial.mid_take());
-
-    // Snapshot SOURCE's synced disk at the uploaded prefix before diverging.
-    kill_down(source_id).await;
-    host_fs::copy_disk(source_id, saved_clean);
-
-    // Branch A (local WAL only, never uploaded): open with bucket reachable, then cut the bucket
-    // before writing payload seed 1 and flushing to SOURCE's disk.
-    scene.gate.set(Odds::NONE);
-    node_local::start(source_id);
-    scene.serves(SOURCE).await;
-    let cell_a_id = base.id();
-    let gate_a = scene.gate.clone();
-    let guest_a = scene
-        .node(SOURCE)
-        .spawn(async move {
-            let guest = guest().await;
-            guest.open_cell(cell_a_id).await.unwrap();
-            gate_a.set(OUT);
-            let seq = guest.next_sequence().await.unwrap();
-            let block = block_of(1, seq);
-            guest.write(ExtentId { cell: cell_a_id.id, sequence: seq }, 0, &block).await.unwrap();
-            guest.commit(Commit::Ordered).await.unwrap();
-            guest
-        })
-        .await
-        .unwrap();
-    madsim::time::sleep(Duration::from_secs(2)).await;
-    kill_down(source_id).await;
-    drop(guest_a);
-    host_fs::copy_disk(source_id, saved_diverged);
-
-    // Branch B (uploaded under the SAME directory copy): restore clean disk, write distinct
-    // payload seed 9 at the same sequence, and upload it so the trusted head still names
-    // `source_copy` with `!mid_take()` while advancing past Branch A's local WAL.
-    host_fs::copy_disk(saved_clean, source_id);
-    scene.gate.set(Odds::NONE);
-    node_local::start(source_id);
-    scene.serves(SOURCE).await;
-    let mut cell_b = base.clone();
-    let cell_b = scene
-        .node(SOURCE)
-        .spawn(async move {
-            let guest = opened(&cell_b).await;
-            let seq = guest.next_sequence().await.unwrap();
-            let block = block_of(9, seq);
-            guest.write(ExtentId { cell: cell_b.cell, sequence: seq }, 0, &block).await.unwrap();
-            guest.commit(Commit::Uploaded).await.unwrap();
-            cell_b.blocks.insert(seq, block);
-            guest.close();
-            cell_b
-        })
-        .await
-        .unwrap();
-    let before_drain = scene.head(&cell_b).await;
-    assert_eq!(before_drain.copy, Some(source_copy));
-    assert!(!before_drain.mid_take());
-
-    // Reboot SOURCE with the diverged local WAL disk while the trusted bucket head still names
-    // `source_copy`. Drain must hit `lacks_uploads` -> `ESTALE`, hand off to `open_to_upload`,
-    // strike the diverged copy, and exit cleanly within 3 s without touching `head`.
-    kill_down(source_id).await;
-    host_fs::copy_disk(saved_diverged, source_id);
-    node_local::start(source_id);
-    scene.serves(SOURCE).await;
-    let at_drain = scene.head(&cell_b).await;
-    assert_eq!(at_drain.copy, Some(source_copy));
-    assert!(!at_drain.mid_take());
-
-    scene
-        .drained(SOURCE, Duration::from_secs(3))
-        .await
-        .unwrap_or_else(|left| panic!("diverged WAL wedged drain past 3 s: {left}"));
-    let after = scene.head(&cell_b).await;
-    assert_eq!(
-        (after.epoch, after.copy, after.token),
-        (before_drain.epoch, before_drain.copy, before_drain.token)
-    );
-    scene.gone(SOURCE).await;
-    // Host 2 reads Branch B's distinct payload intact (Branch A's diverged WAL was never uploaded).
-    scene.found_by(2, &cell_b).await;
 }
 
 /// Regression test for ci-d554adc1 (Cluster A): if a `Fsync::Wal` cell's close is cut short before
@@ -1367,100 +980,6 @@ async fn cut_short_wal_close_with_uploaded_commits_still_detaches_on_drain() {
     scene.retired(SOURCE).await;
     assert_eq!(scene.head(&written).await.wal_peer, None);
     scene.retired(backup_host).await;
-    scene.found_by(reader, &written).await;
-}
-
-/// Regression test for the Falsim `concurrent_control` Peer WAL drain wedge: if a `Fsync::Wal`
-/// cell has un-uploaded Peer WAL commits, its backup peer restarts (new incarnation, wiping its
-/// `<disk>/peer-wal/` scratch), and the writer host also restarts with un-uploaded local commits
-/// (losing `WholeLogs` in memory), `unattended::upload` receives `WalRestarted` (`WrongIncarnation`)
-/// on preflight. A subsequent `SIGTERM` drain must finish promptly without spinning in
-/// `unattended::finish` until the shutdown deadline, while still reporting the un-uploaded cell in
-/// `Left`.
-#[madsim::test]
-async fn unattended_drain_does_not_wedge_when_backup_peer_restarted() {
-    let scene = Scene::new(3).await;
-    bucket_cell::buggify::disable();
-    let (written, guest) = scene.writing(FsyncLevel::Wal, 1).await.remove(0);
-    let stat = scene.stat(SOURCE, &written).await.expect("the source's cell");
-    assert!(stat.uploaded < stat.committed, "expected un-uploaded Peer WAL commits: {stat:?}");
-
-    // Kill SOURCE while the bucket is still gated so its live uploader cannot upload the tail or
-    // clear `wal_peer`, then restore the bucket, read which backup peer holds the tail, restart
-    // `backup_host` (minting a fresh incarnation and wiping its `peer-wal/` scratch), and restart
-    // SOURCE on its preserved disk (losing in-memory `WholeLogs`).
-    let source_node = scene.node(SOURCE).id();
-    node_local::kill_now(source_node);
-    std::mem::forget(guest);
-    host_fs::copy_disk(source_node, source_node);
-    scene.gate.set(Odds::NONE);
-    let backup = scene.head(&written).await.wal_peer.expect("wal commit attached a backup peer");
-    let backup_host = (2..=3)
-        .find(|&h| peer(h).to_string() == backup.addr)
-        .expect("backup peer matches a cluster host");
-    scene.restarts_its_daemon(backup_host).await;
-    restart_host(source_node).await;
-    scene.serves(SOURCE).await;
-    assert_eq!(
-        scene.head(&written).await.wal_peer.as_ref().map(|p| p.incarnation),
-        Some(backup.incarnation),
-        "head still names the restarted backup peer's old incarnation"
-    );
-
-    let started = madsim::time::Instant::now();
-    let drain_budget = Duration::from_secs(10);
-    let left = scene
-        .drained(SOURCE, drain_budget)
-        .await
-        .expect_err("WalRestarted cell remains unuploaded on SOURCE");
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed < Duration::from_secs(5),
-        "drain wedged on restarted backup peer (took {elapsed:?}, budget {drain_budget:?}): {left}"
-    );
-    assert!(left.unuploaded > 0, "WalRestarted cell must still be reported as unuploaded: {left}");
-}
-
-/// Regression test for review rev_Hd1h0vIN4DzcIBd- (#2/#5): a transient backup-peer disk read
-/// error (`PeerWalError::Io` -> `WalUnreadable`) during the final drain pass (`Ending::NoneComes`)
-/// must be retried rather than giving up permanently like `WalRestarted` (`WrongIncarnation`).
-#[madsim::test]
-async fn unattended_drain_retries_transient_peer_wal_read_error() {
-    struct ClearFailpoint(&'static str);
-    impl Drop for ClearFailpoint {
-        fn drop(&mut self) {
-            fail::remove(self.0);
-        }
-    }
-
-    let scene = Scene::new(3).await;
-    bucket_cell::buggify::disable();
-    let (written, guest) = scene.writing(FsyncLevel::Wal, 1).await.remove(0);
-    let stat = scene.stat(SOURCE, &written).await.expect("the source's cell");
-    assert!(stat.uploaded < stat.committed, "expected un-uploaded Peer WAL commits: {stat:?}");
-
-    // Crash and restart SOURCE (preserving its disk but losing in-memory `WholeLogs`) while
-    // keeping `backup_host` alive so SOURCE must stream the tail from `backup_host` on drain.
-    let source_node = scene.node(SOURCE).id();
-    node_local::kill_now(source_node);
-    std::mem::forget(guest);
-    host_fs::copy_disk(source_node, source_node);
-    scene.gate.set(Odds::NONE);
-    let backup = scene.head(&written).await.wal_peer.expect("wal commit attached a backup peer");
-    let backup_host = (2..=3)
-        .find(|&h| peer(h).to_string() == backup.addr)
-        .expect("backup peer matches a cluster host");
-    let reader = if backup_host == 2 { 3 } else { 2 };
-    restart_host(source_node).await;
-    scene.serves(SOURCE).await;
-
-    // Inject two transient `PeerWalError::Io` failures on `backup_host`'s replica reads: SOURCE's
-    // final drain must retry past them and upload every acknowledged commit cleanly.
-    let _clear = ClearFailpoint("peer_wal::read");
-    fail::cfg("peer_wal::read", "2*return->off").unwrap();
-    scene.retired(SOURCE).await;
-    drop(_clear);
-    assert_eq!(scene.head(&written).await.wal_peer, None);
     scene.found_by(reader, &written).await;
 }
 

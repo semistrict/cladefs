@@ -13,7 +13,7 @@ use super::cluster::{Cluster, Cut, SCHEDULE_DISK_FAULTS, control, host_at, peer,
 use super::config::BucketFaultLevel;
 use super::coverage_guards::{SimCellKind, SimCommit, SimFsync, to_commit};
 use super::model::{
-    BlockSpec, CellModel, ClusterModel, Crash, Ending, PinnedReader, Publicness, VersionSnapshot,
+    BlockSpec, CellModel, ClusterModel, Ending, PinnedReader, Publicness, VersionSnapshot,
     is_loss_error, says_wal_held,
 };
 use super::observer::{
@@ -163,8 +163,6 @@ pub(super) struct ExecCtx {
     pub(super) decommissioned: BTreeSet<u64>,
     /// The disks taken out: their hosts, and the directories they are mounted at.
     pub(super) disks_out: Vec<super::moves::DiskOut>,
-    /// How often each host lost its disk.
-    disk_losses: BTreeMap<u8, u64>,
     /// Whether every fault is healed, and what is left is to check.
     pub(super) healed: bool,
     pub(super) observer_trace: StateTrace,
@@ -274,8 +272,8 @@ impl ExecCtx {
     }
 
     /// Tells the model of the hosts whose process died unasked since the last step: by a crash cut
-    /// amid a system call, or as its boot failed. Each lost what it had not synced, as in
-    /// [`Op::CrashHost`] with its disk kept, and is started again at once.
+    /// amid a system call, or as its boot failed. Each is started again at once, its disk as the crash
+    /// left it, as in [`Op::CrashHost`] with its disk kept.
     pub(super) async fn note_unasked_crashes(&mut self) {
         let met = host_fs::faults::crash_cut_hits();
         for _ in self.crash_cuts_met..met {
@@ -339,7 +337,7 @@ impl ExecCtx {
         self.cluster.lost_ephemeral_incarnations.extend(lost.iter().copied());
         let mut lost = lost.into_iter();
         let first = lost.next().unwrap_or(0);
-        self.model.on_host_crash(host, Crash::PowerLost, first);
+        self.model.on_host_crash(host, first);
         for inc in lost {
             self.model.lost_incarnations.push((host, inc));
         }
@@ -351,7 +349,7 @@ impl ExecCtx {
     /// daemon died with it: asked, it may have done all of it, or nothing.
     ///
     /// The model hears first of every daemon started since: what answers is the daemon that is up,
-    /// which has of its cells what the crash before it left, not what the one before was told.
+    /// which has nothing of what the one before it was told.
     pub(super) async fn ask<T>(
         &mut self,
         call: impl Future<Output = Result<tonic::Response<T>, tonic::Status>>,
@@ -464,8 +462,8 @@ impl ExecCtx {
     }
 
     /// Before an answer of `host`'s counts, to a call begun at its boot number `boots`: if it booted
-    /// since, the daemon that answered had what the crash before it left, and the crash is noted
-    /// first. One that died, and booted no more yet, had answered before: its answer holds.
+    /// since, the daemon that answered had nothing of what the one before it did, and the crash is
+    /// noted first. One that died, and booted no more yet, had answered before: its answer holds.
     async fn note_crash_before_answer(&mut self, host: u8, boots: u64) {
         if self.cluster.state.boots(host) != boots {
             self.note_unasked_crashes().await;
@@ -1242,6 +1240,7 @@ impl ExecCtx {
             let Ok(mut cli) = self.connect_on_manager(h).await else {
                 return Outcome::GaveUp;
             };
+            self.model.cells[idx].at_rest = false;
             let req = ResizeCellRequest {
                 tenant: self.model.cells[idx].tenant,
                 cell: self.model.cells[idx].cell,
@@ -2356,8 +2355,7 @@ impl ExecCtx {
     }
 
     /// Drains host `h`, `within` its bound, and stops it. One that drained cleanly has every commit
-    /// it answered for in the bucket, and its disk may go with it, which it does if `lose_disk`:
-    /// one that says it didn't keeps its disk, as its operator is told to.
+    /// it answered for in the bucket. Its disk goes with it if `lose_disk`.
     pub(super) async fn drain_and_stop(
         &mut self,
         h: u8,
@@ -2367,34 +2365,26 @@ impl ExecCtx {
     ) -> Result<(), String> {
         self.forget_guests_on_host(h);
         let drained = self.cluster.drain_host(h, within).await;
-        let crash = match &drained {
-            Ok(()) => {
-                if self.model.on_host_drained(h) {
-                    self.observer().milestone("unopened_cell_host_drained");
-                }
-                self.note_moving_drained(h).await;
-                if lose_disk { Crash::DiskLost } else { Crash::Stopped }
+        if drained.is_ok() {
+            if self.model.on_host_drained(h) {
+                self.observer().milestone("unopened_cell_host_drained");
             }
-            Err(_) => Crash::PowerLost,
-        };
-        if crash == Crash::DiskLost {
-            self.observer().milestone("host_drained_disk_lost");
+            self.note_moving_drained(h).await;
+            if lose_disk {
+                self.observer().milestone("host_drained_disk_lost");
+            }
         }
-        self.host_goes(h, crash, restart_now).await;
+        self.host_goes(h, lose_disk, restart_now).await;
         drained
     }
 
-    /// Kills host `h`, which loses what `crash` says.
-    async fn host_goes(&mut self, h: u8, crash: Crash, restart_now: bool) {
+    /// Kills host `h`, whose disk goes with it if `lose_disk`.
+    async fn host_goes(&mut self, h: u8, lose_disk: bool, restart_now: bool) {
         self.note_incarnations();
-        let lose_disk = crash == Crash::DiskLost;
         let eph_inc = self.incarnation(h).unwrap_or(0);
         self.forget_guests_on_host(h);
         self.cluster.crash_host(h, lose_disk, restart_now).await;
-        self.model.on_host_crash(h, crash, eph_inc);
-        if lose_disk {
-            *self.disk_losses.entry(h).or_default() += 1;
-        }
+        self.model.on_host_crash(h, eph_inc);
         let its = self.incarnations.iter().filter(|(_, host)| **host == h);
         self.cluster.lost_ephemeral_incarnations.extend(its.map(|(inc, _)| *inc));
         if restart_now {
@@ -2921,10 +2911,6 @@ impl ExecCtx {
         })
     }
 
-    pub(super) fn disk_losses(&self, host: u8) -> u64 {
-        self.disk_losses.get(&host).copied().unwrap_or(0)
-    }
-
     pub(super) fn op_crash_host(
         &mut self,
         host: u8,
@@ -2942,8 +2928,7 @@ impl ExecCtx {
             {
                 return Outcome::Skipped;
             }
-            let crash = if lose_disk { Crash::DiskLost } else { Crash::PowerLost };
-            self.host_goes(h, crash, restart_now).await;
+            self.host_goes(h, lose_disk, restart_now).await;
             self.observer().milestone(match lose_disk {
                 true => "host_crashed_disk_lost",
                 false => "host_crashed",
@@ -3445,7 +3430,6 @@ async fn execute_schedule(
                 incarnations: BTreeMap::new(),
                 decommissioned: BTreeSet::new(),
                 disks_out: Vec::new(),
-                disk_losses: BTreeMap::new(),
                 healed: false,
                 observer_trace: trace,
                 observer_last: last,

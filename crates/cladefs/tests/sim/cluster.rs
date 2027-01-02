@@ -67,7 +67,12 @@ pub fn host_ip(host: u8) -> IpAddr {
 }
 
 pub fn control(host: u8) -> SocketAddr {
-    SocketAddr::new(host_ip(host), CONTROL)
+    control_at(host_ip(host))
+}
+
+/// Where the daemon at `ip` answers control calls.
+pub fn control_at(ip: IpAddr) -> SocketAddr {
+    SocketAddr::new(ip, CONTROL)
 }
 
 pub fn peer(host: u8) -> SocketAddr {
@@ -222,7 +227,6 @@ pub struct ClusterState {
     daemons: Mutex<HashMap<u8, Arc<Daemon>>>,
     fenced: Mutex<BTreeSet<madsim::task::NodeId>>,
     boots: Mutex<Boots>,
-    cut_short: Mutex<BTreeMap<(u8, CellId), bool>>,
     /// Current per-boot ID of each host's registered daemon (or last known while down).
     incarnations: Mutex<BTreeMap<u8, u64>>,
     /// All prior boot IDs ever registered on each host so crashes mid-boot are never missed.
@@ -311,7 +315,6 @@ impl ClusterState {
     /// `host`, down and forgotten, lost its disk, its incarnation with it.
     pub fn disk_lost(&self, host: u8) {
         self.incarnations.lock().unwrap().remove(&host);
-        self.cut_short.lock().unwrap().retain(|&(of, _), _| of != host);
     }
 
     pub fn is_fenced(&self, node: madsim::task::NodeId) -> bool {
@@ -324,21 +327,6 @@ impl ClusterState {
 
     pub fn unfence(&self, node: madsim::task::NodeId) {
         self.fenced.lock().unwrap().remove(&node);
-    }
-
-    /// The cells whose making a crash of their host cut short, as each boot found their directories
-    /// ([`cells_marked`]), but for those of a disk lost since; and whether the crash left of their
-    /// `unmade` marker its name alone.
-    pub fn cut_short(&self) -> BTreeMap<(u8, CellId), bool> {
-        self.cut_short.lock().unwrap().clone()
-    }
-
-    /// Notes the makings that a crash cut short on the disk of `host`, which `node` boots.
-    fn note_cut_short(&self, host: u8, node: madsim::task::NodeId) {
-        let mut cut_short = self.cut_short.lock().unwrap();
-        for (cell, len) in cells_marked(node, "unmade") {
-            *cut_short.entry((host, cell)).or_default() |= len == 0;
-        }
     }
 }
 
@@ -362,6 +350,13 @@ pub fn removing_cell_named(dir: &Path) -> Option<CellId> {
     let rest = name_of_cell.strip_prefix(".removing-")?;
     let (id, _) = cladefs_core::copies::parse(rest)?;
     Some(CellId { tenant: base32_id::parse_padded(&name(tenant)?)?, id })
+}
+
+/// The daemons that have a directory of their boot on `node`'s disks, by their boot IDs.
+pub fn boots_on(node: madsim::task::NodeId) -> BTreeSet<u64> {
+    let boot_id = |dir: &Path| base32_id::parse(dir.file_name()?.to_str()?.strip_prefix("boot-")?);
+    let dirs = host_fs::walk_disk(node).into_iter().filter(|(_, stat)| stat.dir);
+    dirs.filter_map(|(dir, _)| boot_id(&dir)).collect()
 }
 
 /// The cells that have a directory on `node`'s disk.
@@ -845,8 +840,6 @@ pub async fn boot_cluster_host(
         std::future::pending::<()>().await;
     }
     host_fs::may_block(|| while host_fs::create_dir_all_durably(root).is_err() {});
-    // Past its disk's first call, which finds it as the crash left it.
-    state.note_cut_short(host, madsim::plugin::node());
 
     let mut cfg = Config::default();
     cfg.daemon.vm_socket = Some(root.join("vms.sock"));

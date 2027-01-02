@@ -15,8 +15,8 @@ use common::process::SpawnedDaemon;
 
 use cladefs::cladefsd::control::cell_move::CellMove;
 use cladefs::cladefsd::control::proto::{
-    DecommissionHostRequest, EphemeralHost, ForkCellRequest, ListEphemeralHostsRequest,
-    MakeVersionRequest, ReceiveCellHandoverResponse, SyncCellRequest,
+    CellKind, CreateCellRequest, DecommissionHostRequest, EphemeralHost, ForkCellRequest,
+    ListEphemeralHostsRequest, MakeVersionRequest, ReceiveCellHandoverResponse, SyncCellRequest,
 };
 use cladefs::testing::{Control, HeldAddress};
 use cladefs::{CellClient, CellId, ExtentId, VolatileSlice, VolatileSliceMut};
@@ -203,6 +203,19 @@ impl Daemon {
         assert_ne!(stats.boot_id, 0);
         assert_eq!(stats.incarnation, stats.boot_id);
         stats.incarnation
+    }
+
+    /// Takes `cell`, a persistent one, from the bucket here, placed at `token`.
+    fn take(&self, cell: CellId, token: u64) {
+        let taking = CreateCellRequest {
+            capacity: CAPACITY,
+            token: Some(token),
+            tenant: cell.tenant,
+            cell: cell.id,
+            kind: CellKind::Disk as i32,
+            ..Default::default()
+        };
+        self.control.call(async |client| client.create_cell(taking.clone()).await).unwrap();
     }
 
     /// Kills its process, as a crash does.
@@ -574,26 +587,26 @@ fn an_ephemeral_cell_ends_with_its_daemon() {
     assert_eq!(forked.source.ephemeral_hosts(), [host(true)]);
 }
 
-/// A persistent cell's offer outlives its source's daemon, which knows of it by what it left in the
-/// cell's directory: no other hand-over of the cell begins, and an abort takes the cell back, whole,
-/// its late move refused, though the target was down as the offer was made.
+/// A persistent cell's offer ends with its source's daemon, and so does what it held of the cell: the
+/// daemon started again aborts it, asked however often, and serves the cell, taken there anew, as the
+/// bucket has it. That opening ends the offer for its target too, whose late move is refused.
 #[test]
-fn a_persistent_cells_offer_outlives_its_daemon() {
+fn a_persistent_cells_offer_ends_with_its_daemon() {
     use cladefs::Errno;
     let mut forked = forked(1);
     let cell = CellId { tenant: forked.version.tenant, id: forked.version.cell };
     let mut moving = forked.planned_persistent();
-    forked.target.kill();
     forked.source.start(&mut moving).unwrap();
     forked.restart(0);
-    forked.restart(1);
-    let again = forked.source.start(&mut forked.planned_persistent()).unwrap_err();
-    assert_eq!(again.errno(), Some(Errno::EBUSY), "offered twice at once: {again:#}");
-    forked.source.abort(&moving).unwrap();
-    let late = forked.target.receive(&moving).unwrap_err();
-    assert_eq!(late.errno(), Some(Errno::ESTALE), "{late:#}");
+    for asked in ["first", "again"] {
+        let kept = forked.source.abort(&moving);
+        assert!(kept.is_ok(), "asked {asked}: {kept:?}");
+    }
+    forked.source.take(cell, TOKEN + 2);
     let client = CellClient::connect_cell(&forked.source.vms, cell).unwrap();
     assert!(read(&client, forked.inherited) == data(1), "its extent read otherwise");
+    let late = forked.target.receive(&moving).unwrap_err();
+    assert_eq!(late.errno(), Some(Errno::ESTALE), "{late:#}");
 }
 
 /// Board 19633: the calls of a hand-over's target, sent to its source by mistake, are refused, and
@@ -690,14 +703,17 @@ fn a_bucket_failing_for_a_moment_says_its_errno_and_the_hand_over_goes_on() {
     use cladefs::Errno;
     let mut forked = forked(1);
 
-    // The source's, of a persistent cell, which its daemon started again still has.
-    let mut moving = forked.planned_persistent();
-    forked.restart_with(0, &[("FAILPOINTS", "head::record_read=return")]);
+    // The source's, of a persistent cell it just made, whose head it reads first as it is asked.
+    forked.restart_with(0, &[("FAILPOINTS", "head::record_read=2*return->off")]);
+    let client = CellClient::connect_new(&forked.source.vms, 0, CAPACITY).unwrap();
+    let made = CellId { tenant: 0, id: client.cell() };
+    write(&client, ExtentId { cell: made.id, sequence: 1 });
+    drop(client);
+    let mut moving = CellMove::new_persistent(made, &forked.peers[0][0], TOKEN, TOKEN + 1);
     let failed = forked.source.allow(&moving).unwrap_err();
     assert_eq!(failed.errno(), Some(Errno::EIO), "{failed:#}");
     let failed = forked.source.start(&mut moving).unwrap_err();
     assert_eq!(failed.errno(), Some(Errno::EIO), "{failed:#}");
-    forked.restart(0);
     forked.source.start(&mut moving).unwrap();
     forked.source.abort(&moving).unwrap();
 

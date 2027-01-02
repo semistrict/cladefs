@@ -869,14 +869,3 @@ async fn taking_a_cell_a_killed_storage_sweep_took_heals_it() {
     swept.write_on(2).await;
     swept.assert_whole().await;
 }
-
-/// What a killed sweep left of a closed cell, the host that has its directory puts right as it
-/// starts again.
-#[madsim::test]
-async fn restarting_the_host_of_a_cell_a_killed_storage_sweep_took_heals_it() {
-    let swept = SweptWorld::after(Sweep::Killed).await;
-    restart_host(swept.world.node(1).id()).await;
-    swept.world.wait_storage(CURRENT_STORAGE).await;
-    madsim::time::sleep(Duration::from_secs(600)).await;
-    swept.assert_whole().await;
-}

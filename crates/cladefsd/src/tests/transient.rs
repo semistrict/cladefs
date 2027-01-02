@@ -2005,9 +2005,9 @@ fn managed_surfaces_recover_after_fault_windows() {
 }
 
 /// Regression test for ci-d554adc1 (Cluster E): overwriting `Leftover::Making` with
-/// `Leftover::Removal` (or `Leftover::Empty`) in `DiskPool::leftovers` after a failed `DropCell` /
-/// `DeleteCell` must still clean up an `unmade` directory on `copies::sweep_all` instead of
-/// returning `Ok(())` and forgetting it on disk.
+/// `Leftover::Removal` in `DiskPool::leftovers` after a failed `DropCell` / `DeleteCell` must still
+/// clean up an `unmade` directory on `copies::sweep_all` instead of returning `Ok(())` and
+/// forgetting it on disk.
 #[test]
 fn sweep_all_cleans_unmade_dir_after_removal_leftover_overwrite() {
     let _bucket = Bucket::host();
@@ -2017,22 +2017,15 @@ fn sweep_all_cleans_unmade_dir_after_removal_leftover_overwrite() {
     let disk = &pool.disks()[0];
     let cell = cladefs_core::CellId { tenant: 0, id: 0x1234_5678 };
 
-    for tag in [crate::disks::Leftover::Removal, crate::disks::Leftover::Empty] {
-        let path =
-            runtime.block_on(pool.new_dir(disk, cell, crate::disks::CopyState::Cell)).unwrap();
-        std::fs::create_dir_all(&path).unwrap();
-        local_cell::left_unmade_on(daemon.host.local(), &path);
-        pool.leave(cell, &path, crate::disks::Leftover::Making);
-        // Simulate a failed DeleteCell/DropCell overwriting the Making leftover tag.
-        pool.leave(cell, &path, tag);
+    let path = runtime.block_on(pool.new_dir(disk, cell, crate::disks::CopyState::Cell)).unwrap();
+    std::fs::create_dir_all(&path).unwrap();
+    local_cell::left_unmade_on(daemon.host.local(), &path);
+    pool.leave(cell, &path, crate::disks::Leftover::Making);
+    // Simulate a failed DeleteCell/DropCell overwriting the Making leftover tag.
+    pool.leave(cell, &path, crate::disks::Leftover::Removal);
 
-        runtime.block_on(crate::copies::sweep_all(daemon));
-        assert!(
-            !path.exists(),
-            "sweep_all leaked unmade dir {} after leftover tag {tag:?}",
-            path.display()
-        );
-    }
+    runtime.block_on(crate::copies::sweep_all(daemon));
+    assert!(!path.exists(), "sweep_all leaked unmade dir {}", path.display());
 }
 
 /// Regression test for `cells::make_version` when `keep_last.is_some()`:

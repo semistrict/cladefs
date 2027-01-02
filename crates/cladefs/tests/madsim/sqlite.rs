@@ -211,6 +211,18 @@ async fn sqlite_transactions_survive_cancel_and_restart() {
         .await
         .unwrap();
     restart_host(nodes[0].id()).await;
+    mgr.spawn(async move {
+        let taking = CreateCellRequest {
+            cell: cell.id,
+            capacity: CAPACITY,
+            kind: CellKind::Sqlite as i32,
+            token: Some(11),
+            ..Default::default()
+        };
+        connect(1).await.create_cell(taking).await.unwrap();
+    })
+    .await
+    .unwrap();
     let writer = madsim::runtime::Handle::current().get_node(nodes[0].id()).unwrap();
     let recovered = writer.spawn(async move {
         madsim::task::spawn_local(async move {

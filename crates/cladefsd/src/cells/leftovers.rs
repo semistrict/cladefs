@@ -341,18 +341,6 @@ pub(crate) async fn finish_local_removal(
     not_removed(path, synced)
 }
 
-/// Removes the cell directory at `path` that has neither a cell description (`store`) nor a making
-/// or removal marker (`unmade`, `store.deleted`): what a removal's last steps or a making's first
-/// left (board 19989), retiring any ephemeral head it names first.
-pub(crate) async fn clear_empty(
-    daemon: &Arc<Daemon>,
-    cell: CellId,
-    path: &Path,
-) -> Result<(), Errno> {
-    let _hold = hold_cell_alone_within(daemon, path, std::time::Duration::ZERO).await?;
-    clean_leftover_held(daemon, cell, path).await
-}
-
 /// The errno of `removed`, what removing the leftover at `path` came to, logged.
 fn not_removed(path: &Path, removed: Result<(), anyhow::Error>) -> Result<(), Errno> {
     removed.map_err(|err| {

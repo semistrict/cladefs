@@ -15,7 +15,7 @@ use super::config::BucketFaultLevel;
 use super::coverage_guards::SimCommit;
 use super::executor::{ExecCtx, OpFuture, STEP_RPC_TIMEOUT, taking, verify_extents_on_guest};
 use super::heal::{AGAIN_AFTER, HEALED_WITHIN};
-use super::model::{CellModel, Crash, Ending};
+use super::model::{CellModel, Ending};
 use super::observer::Outcome;
 use super::ops::{Beside, During, HandoverAction, NetFaultKind, WriteSize};
 use bucket_cell::layout::{CellId, Head};
@@ -56,18 +56,17 @@ impl From<tonic::Status> for Refused {
 pub(super) struct Move {
     pub(super) cell: usize,
     src: u8,
-    /// The source's incarnation as it was asked: another answers for a disk it doesn't have.
     src_incarnation: Option<u64>,
+    /// Boots of the source as it was asked: the daemon of a later one has nothing of the cell, and
+    /// only the head is left to say where that is.
+    src_boots: u64,
     dst: u8,
     dst_incarnation: Option<u64>,
-    /// Boots of the destination, and losses of its disk, as it was asked.
+    /// Boots of the destination as it was asked.
     dst_boots: u64,
-    dst_losses: u64,
     plan: CellHandover,
     /// Its answer to come, unless its caller gave up on it.
     answer: Option<madsim::task::JoinHandle<Answered>>,
-    /// Losses of the source's disk as it was asked: past one, only the head is left to say.
-    src_losses: u64,
     /// What asks for the move, once its source has offered the cell.
     offered: Option<ReceiveCellHandoverRequest>,
     /// Whether the cell was taken on the target meanwhile, at the token that the move would give it.
@@ -126,8 +125,8 @@ enum Take {
 /// A disk taken out of a host.
 pub(super) struct DiskOut {
     host: u8,
-    /// Its directory of cells.
-    cells: PathBuf,
+    /// The directory that fails.
+    at: PathBuf,
     /// Boots of the host as it went.
     boots: u64,
 }
@@ -256,13 +255,12 @@ impl ExecCtx {
             cell,
             src,
             src_incarnation: self.incarnation(src),
+            src_boots: self.cluster.state.boots(src),
             dst,
             dst_incarnation: self.incarnation(dst),
             dst_boots: self.cluster.state.boots(dst),
-            dst_losses: self.disk_losses(dst),
             plan,
             answer: None,
-            src_losses: self.disk_losses(src),
             offered: None,
             taken: Take::No,
             told: Vec::new(),
@@ -423,7 +421,7 @@ impl ExecCtx {
         if taken == Take::No && self.stop_process(dst).await {
             taken = self.take_at_target(idx, dst).await;
         }
-        let (boots, losses) = (self.cluster.state.boots(dst), self.disk_losses(dst));
+        let boots = self.cluster.state.boots(dst);
         let Some(m) = self.moves.iter_mut().find(|m| m.cell == idx) else { return false };
         m.taken = taken;
         if taken == Take::Unsure {
@@ -435,7 +433,7 @@ impl ExecCtx {
             return false;
         }
         // Its files are there from now on, for a crash to take.
-        (m.dst_boots, m.dst_losses) = (boots, losses);
+        m.dst_boots = boots;
         let offered = m.offered.clone();
         self.observer().milestone("taken_beside_its_hand_over");
         let Ok(mut cli) = self.connect_on_manager(dst).await else { return true };
@@ -571,9 +569,7 @@ impl ExecCtx {
         self.cluster.state.forget(host);
         host_fs::copy_disk(node, node);
         self.cluster.restart_host(host).await;
-        // What the daemon said was ordered was in its memory; its per-boot ID also ended so
-        // ephemeral cells do not survive the crash-restart.
-        self.model.on_host_crash(host, Crash::Stopped, eph_inc);
+        self.model.on_host_crash(host, eph_inc);
         self.model.on_host_restart(host);
         self.observer().milestone("daemon_stopped");
         true
@@ -595,18 +591,28 @@ impl ExecCtx {
     }
 
     /// Takes the disk of `host`'s that has the cell out, or its first if none has.
+    ///
+    /// A host's only disk is its root, where what is on no disk of a real host's is too: what its
+    /// daemon writes there fails, and the next daemon finds it working.
     fn take_disk_out(&mut self, host: u8, idx: usize) -> bool {
-        let cells = self.dirs_of(host, idx).first().and_then(|dir| dir.ancestors().nth(2)).map_or(
-            self.cluster.host_roots[usize::from(host - 1)].join(
-                if self.schedule.config.extra_rw_disks > 0 { "disk0/cells" } else { "cells" },
-            ),
-            Path::to_path_buf,
-        );
-        host_fs::faults::kill_disk(self.cluster.host_node(host), &cells);
+        let root = &self.cluster.host_roots[usize::from(host - 1)];
+        let at = if self.schedule.config.extra_rw_disks > 0 {
+            let of_root = |dir: &Path| dir.parent() == Some(root);
+            let dirs = self.dirs_of(host, idx);
+            let disk = dirs.first().and_then(|dir| dir.ancestors().find(|dir| of_root(dir)));
+            disk.map_or(root.join("disk0"), Path::to_path_buf)
+        } else {
+            let Some(boot_id) = self.cluster.state.daemon(host).map(|daemon| daemon.boot_id())
+            else {
+                return false;
+            };
+            root.join(format!("boot-{}", base32_id::Short(boot_id)))
+        };
+        host_fs::faults::kill_disk(self.cluster.host_node(host), &at);
         for cell in self.model.cells.iter_mut().filter(|c| c.owner == host && c.is_moving()) {
             cell.closing_refused = true;
         }
-        self.disks_out.push(DiskOut { host, cells, boots: self.cluster.state.boots(host) });
+        self.disks_out.push(DiskOut { host, at, boots: self.cluster.state.boots(host) });
         self.observer().milestone("disk_taken_out");
         true
     }
@@ -637,8 +643,8 @@ impl ExecCtx {
 
     /// Has every disk taken out serve again.
     pub(super) async fn bring_disks_back(&mut self) {
-        for DiskOut { host, cells, boots } in std::mem::take(&mut self.disks_out) {
-            host_fs::faults::revive_disk(self.cluster.host_node(host), &cells);
+        for DiskOut { host, at, boots } in std::mem::take(&mut self.disks_out) {
+            host_fs::faults::revive_disk(self.cluster.host_node(host), &at);
             // board 19699: a daemon that started without a disk of several never looks for it again.
             if self.schedule.config.extra_rw_disks > 0 && self.cluster.state.boots(host) != boots {
                 self.stop_process(host).await;
@@ -653,25 +659,21 @@ impl ExecCtx {
     pub(super) async fn note_moving_drained(&mut self, host: u8) {
         let mut its = Vec::new();
         for m in &self.moves {
-            let kept = |at: u8, losses: u64| at == host && self.disk_losses(host) == losses;
+            // Up since it was asked.
+            let same = |at: u8, boots: u64| at == host && self.cluster.state.boots(at) == boots;
             let c = &self.model.cells[m.cell];
             let whole = !c.contested
-                && !c.disk_lost
+                && !c.files_gone
                 && !c.on_left_copy
-                && c.crash.is_none()
+                && !c.crashed
                 && !c.late_drops.contains(&m.src);
-            if kept(m.src, m.src_losses) && c.owner == host && whole {
+            if same(m.src, m.src_boots) && c.owner == host && whole {
                 its.push((m.cell, c.token));
             }
             // One taken there lacks what its source alone had, and that host can't answer for it.
             // A destination with an unanswered `DropCell` in flight may also have lost the local
             // copy before draining, so it cannot vouch for the source's pending commits.
-            let up_since = self.cluster.state.boots(host) == m.dst_boots;
-            if kept(m.dst, m.dst_losses)
-                && up_since
-                && !m.was_taken()
-                && !c.late_drops.contains(&m.dst)
-            {
+            if same(m.dst, m.dst_boots) && !m.was_taken() && !c.late_drops.contains(&m.dst) {
                 its.push((m.cell, m.target_token()));
             }
         }
@@ -717,9 +719,9 @@ impl ExecCtx {
                 self.moves.push(m);
                 return false;
             };
-            // Of a source that lost its disk, only the head is left to say.
-            let lost = self.disk_losses(m.src) != m.src_losses;
-            m.ended(if lost { Said::Nothing } else { said });
+            // Another daemon than the one that was asked has only the head to say it by.
+            let ended = self.cluster.state.boots(m.src) != m.src_boots;
+            m.ended(if ended { Said::Nothing } else { said });
         }
         // The hand-over that the abort ended says so too, or nothing by its caller's own bound.
         if let Some(answer) = m.answer.take() {
@@ -973,15 +975,15 @@ impl ExecCtx {
         match place {
             Place::Here(host) if host == self.model.cells[idx].owner => {
                 self.model.cells[idx].settle_crash();
-                // The host that its target's disk was lost of is another since, which takes nothing.
-                if self.disk_losses(m.dst) != m.dst_losses {
+                // The host whose daemon ended is another since, which takes nothing.
+                if self.cluster.state.boots(m.dst) != m.dst_boots {
                     self.observer().milestone("ephemeral_kept_from_a_replaced_host");
                 }
             }
             Place::Here(host) => self.note_ephemeral_moved(idx, host),
             Place::Lost(_) => {
-                self.model.cells[idx].lost_with_its_disk();
-                self.observer().milestone("ephemeral_lost_with_its_disk");
+                self.model.cells[idx].lost_with_its_daemon();
+                self.observer().milestone("ephemeral_lost_with_its_daemon");
             }
             // A deletion that gave no answer landed.
             Place::Gone if self.model.cells[idx].maybe_deleted => {
@@ -1001,30 +1003,26 @@ impl ExecCtx {
                         false => "unmoved_cells_host_drained_unread",
                     });
                 }
-                let since = if self.disk_losses(m.dst) != m.dst_losses {
-                    Some(Crash::DiskLost)
-                } else {
-                    let rebooted = self.cluster.state.boots(m.dst) != m.dst_boots;
-                    rebooted.then_some(Crash::PowerLost)
-                };
+                let ended =
+                    self.is_host_down(m.dst) || self.cluster.state.boots(m.dst) != m.dst_boots;
                 if m.target_token() == token && m.taken == Take::Landed {
-                    self.model.cells[idx].taken_beside(m.dst, token, since);
+                    self.model.cells[idx].taken_beside(m.dst, token, ended);
                     return;
                 }
                 if !moved {
                     self.model.cells[idx].settle_crash();
                     return;
                 }
-                // Live handover transfers the local WAL peer-to-peer to `dst`'s local disk without
-                // necessarily uploading to the cold bucket, so keep `ordered_pending` local rather
-                // than falsely taking it for cold, `durable`.
-                self.model.cells[idx].handed_over(m.dst, token, since);
+                // Live handover transfers the local WAL peer-to-peer to `dst` without necessarily
+                // uploading to the cold bucket, so keep `ordered_pending` local rather than falsely
+                // taking it for cold, `durable`.
+                self.model.cells[idx].handed_over(m.dst, token, ended);
                 self.observer().milestone("handover_committed");
             }
         }
     }
 
-    /// An ephemeral cell is `dst`'s from here on: whole, and on its disk.
+    /// An ephemeral cell is `dst`'s from here on: whole.
     pub(super) fn note_ephemeral_moved(&mut self, idx: usize, dst: u8) {
         let incarnation = self.incarnation(dst).unwrap_or(0);
         self.model.cells[idx].ephemeral_handed_over(dst, incarnation);
@@ -1059,11 +1057,7 @@ impl ExecCtx {
                 let goes = |i: &usize| {
                     let c = &self.model.cells[*i];
                     let there = !c.deleted && c.owner == src && c.tenant == tenant;
-                    *i != idx
-                        && there
-                        && !c.needs_reopen
-                        && c.surely_its_owners()
-                        && c.crash.is_none()
+                    *i != idx && there && !c.needs_reopen && c.surely_its_owners() && !c.crashed
                 };
                 others.extend((0..self.model.cells.len()).filter(goes).take(3));
             }

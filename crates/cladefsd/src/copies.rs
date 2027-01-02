@@ -94,8 +94,7 @@ pub(crate) async fn settle(d: &Arc<Daemon>, cell: CellId) -> Result<Option<PathB
         Some(copies::at(&copy.path)) == head.copy
             && head.ephemeral_owner.is_none_or(|owner| owner == here)
     };
-    let (copies, whole) = pool.look(cell);
-    match copies.into_iter().find(named) {
+    match pool.copies(cell).into_iter().find(named) {
         Some(CellCopy { path, state }) => {
             if state == CopyState::Staged {
                 match cells::hold_cell_alone_within(d, &path, Duration::ZERO).await {
@@ -109,13 +108,7 @@ pub(crate) async fn settle(d: &Arc<Daemon>, cell: CellId) -> Result<Option<PathB
             }
             Ok(Some(path))
         }
-        None => {
-            // It may be on a disk of this host's that is offline.
-            match whole || head.ephemeral_owner.is_some_and(|owner| owner != here) {
-                true => Ok(None),
-                false => Err(Errno::EIO),
-            }
-        }
+        None => Ok(None),
     }
 }
 
@@ -472,7 +465,7 @@ pub(crate) async fn remove_left(d: &Arc<Daemon>, cell: CellId) -> Result<bool, E
 
 /// Prefix for directories moved out of the cell namespace before local-only removal so an
 /// interrupted cleanup (even an EIO on the final `rmdir`) can never leave an empty cell-named
-/// directory that `clear_empty_held` would misclassify as an unmade creation (review #2118 #8482).
+/// directory that would be taken for an unmade creation (review #2118 #8482).
 pub(crate) const REMOVING_PREFIX: &str = ".removing-";
 
 /// Removes the directory at `path`, held, which is not `cell`: renames it out of the cell
@@ -487,8 +480,8 @@ pub(crate) async fn remove(
     remove_local_only(d, Some(pool), cell, path).await
 }
 
-/// Shared durable local-only removal used by [`remove`] and by `clear_empty_held` for interrupted
-/// handover directories (review #2133 #8580/#8582/#8583): atomically renames `<CELL>.<COPY>` to
+/// Shared durable local-only removal used by [`remove`] and by [`cells::finish_removal`] for
+/// interrupted handover directories (review #2133 #8580/#8582/#8583): atomically renames `<CELL>.<COPY>` to
 /// `.removing-<CELL>.<COPY>`, retires path-keyed bookkeeping for the original path, syncs the
 /// parent directory BEFORE deleting contents, and queues `Leftover::LocalRemoval` on any
 /// post-rename failure.
@@ -511,7 +504,7 @@ pub(crate) async fn remove_local_only(
         removing.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     // Step 1: atomically rename `<TENANT>/<CELL>.<COPY>` -> `<TENANT>/.removing-<CELL>.<COPY>`.
     // If rename fails (e.g. EIO), `<CELL>.<COPY>` remains intact on disk with its markers and is
-    // retried on the next sweep; once renamed, it can never become `Leftover::Empty`.
+    // retried on the next sweep.
     match host_fs::aio::rename(path, &removing).await {
         Ok(()) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -578,21 +571,18 @@ pub(crate) async fn remove_local_only(
     Ok(())
 }
 
-/// Sees to every directory that anything left on this daemon's disks: what makings, this daemon's or
-/// the one's before it, left unmade ([`cells::clean_unmade`]), the rest of a removal cut short
-/// ([`cells::finish_removal`]), undescribed leftovers ([`cells::clear_empty`]), and what hand-overs
-/// did ([`sweep`]).
+/// Sees to every directory that anything of this daemon's left on its disks: what makings left
+/// unmade ([`cells::clean_unmade`]), the rest of a removal that failed ([`cells::finish_removal`]),
+/// and what hand-overs did ([`sweep`]).
 /// What fails is left as it is, for the next sweep of them all: unmade, it opens as no cell.
 pub(crate) async fn sweep_all(d: &Arc<Daemon>) {
     let Some(pool) = d.disk_pool() else { return };
-    pool.list_rest().await;
     let mut cleaned = 0usize;
     for (cell, path, left) in pool.leftovers() {
         let cleared = match left {
             Leftover::Making => clean(d, cell, &path).await,
             Leftover::Removal => cells::finish_removal(d, cell, &path).await,
             Leftover::LocalRemoval => cells::finish_local_removal(d, cell, &path).await,
-            Leftover::Empty => cells::clear_empty(d, cell, &path).await,
         };
         match cleared {
             Ok(()) => {

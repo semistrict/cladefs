@@ -209,10 +209,10 @@ impl StressEnv {
         };
 
         let peer_wal = if cfg.fsync == FsyncMode::Wal {
-            let wal_dir = root_dir.join("peer-wal");
+            let peer_boot_id = bucket_cell::Host::new().boot_id();
+            let wal_dir = root_dir.join(format!("backup-{}", base32_id::Short(peer_boot_id)));
             std::fs::create_dir_all(&wal_dir)?;
             let host_disk = bucket_cell::host_disk::HostDisk::of(&wal_dir)?;
-            let peer_boot_id = bucket_cell::Host::new().boot_id();
             let store = rt.block_on(PeerWalStore::open(
                 peer_boot_id,
                 vec![PeerWalDisk { root: wal_dir, host_disk }],

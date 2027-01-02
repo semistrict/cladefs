@@ -323,6 +323,8 @@ pub struct HostDisk {
     pub dirty: Count,
     /// Bytes the Peer WAL's scratch segments hold on this disk's filesystem (board 16996).
     pub wal: Count,
+    /// What earlier daemons left on it of their cells and replicas, until it is deleted.
+    pub earlier: Count,
     /// What the governor allows the daemon to keep on it, cells and part cache together:
     /// `u64::MAX` while no governor looks at it.
     allowance: AtomicU64,
@@ -455,6 +457,7 @@ impl HostDisk {
             cache_writing: Count::default(),
             dirty: Count::default(),
             wal: Count::default(),
+            earlier: Count::default(),
             allowance: AtomicU64::new(u64::MAX),
             headroom: AtomicU64::new(0),
             pressure: AtomicBool::new(false),
@@ -537,9 +540,22 @@ impl HostDisk {
         }
     }
 
-    /// What the daemon keeps on it: its cells', its part cache's, and its Peer WAL segments'.
+    /// What the daemon keeps on it: its cells', its part cache's, its Peer WAL segments', and what
+    /// earlier daemons left.
     pub fn held(&self) -> u64 {
-        self.cells.bytes().saturating_add(self.cache.get()).saturating_add(self.wal.get())
+        self.cells.bytes().saturating_add(self.cache.get()).saturating_add(self.beside_cells())
+    }
+
+    /// What is on it beside its cells and its part cache, which neither can have: its Peer WAL
+    /// segments, and what earlier daemons left.
+    fn beside_cells(&self) -> u64 {
+        self.wal.get().saturating_add(self.earlier.get())
+    }
+
+    /// What its cells can't have of `allowance`, or have taken: what they are charged, and what is
+    /// there beside them but the part cache, which gives way to them.
+    pub fn taken(&self) -> u64 {
+        self.cells.charged().saturating_add(self.beside_cells())
     }
 
     /// What the governor allows the daemon to keep on it: `u64::MAX` while none looks at it.
@@ -587,7 +603,7 @@ impl HostDisk {
     /// band their writes go on in while the part cache gives way: the governor evicts it to a whole
     /// band under their room, so that only backups that outrun its eviction find less.
     fn has_room_for_backup(&self, bytes: u64) -> bool {
-        let taken = self.cells.charged().saturating_add(self.wal.get()).saturating_add(bytes);
+        let taken = self.taken().saturating_add(bytes);
         let (cells, cache) = (taken.saturating_add(self.headroom()), self.cache.get());
         let allowance = self.effective_allowance();
         cells <= allowance
@@ -776,12 +792,10 @@ impl HostDisk {
         }
     }
 
-    /// Bytes of spare capacity left by cells and on-disk WAL segments under the current governed
-    /// allowance (and hard cap).
+    /// Bytes of spare capacity left by what is taken of it ([`Self::taken`]) under the current
+    /// governed allowance (and hard cap).
     pub fn spare(&self) -> u64 {
-        self.effective_allowance()
-            .saturating_sub(self.cells.charged())
-            .saturating_sub(self.wal.get())
+        self.effective_allowance().saturating_sub(self.taken())
     }
 
     /// Whether new cells may be placed on this disk (`Online` and `ReadWrite`).

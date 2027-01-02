@@ -398,8 +398,8 @@ pub struct DiskEntryConfig {
     /// Stable operator-facing identifier for this disk (defaults to `disk-<index>`).
     #[serde(default)]
     pub id: Option<String>,
-    /// Root directory owned by `cladefsd` on this filesystem (`cells/` and `part-cache/`
-    /// are managed automatically inside it).
+    /// Root directory owned by `cladefsd` on this filesystem, which keeps in it what it writes: a
+    /// `boot-<BOOT ID>/` of its own, and the `part-cache/` that the next daemon goes on with.
     pub path: PathBuf,
     /// Per-disk hard byte cap (`cells + reserve + pledged + cache`). Unset = uncapped (governed
     /// by filesystem free space minus headroom).

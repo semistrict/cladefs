@@ -14,22 +14,36 @@
 pub mod daemon;
 pub mod process;
 
+/// What is in the directory `dir`: nothing, if it is not there, or went meanwhile.
+fn listed(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    match std::fs::read_dir(dir) {
+        Ok(entries) => entries.map(|entry| entry.unwrap().path()).collect(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(err) => panic!("listing {}: {err}", dir.display()),
+    }
+}
+
+/// The boot directories on the disk at `root`: its daemon's, and those of the daemons before it that
+/// it has yet to delete.
+pub fn boot_dirs(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let of_a_boot = |path: &std::path::PathBuf| {
+        let name = path.file_name().unwrap().to_str().unwrap();
+        name.strip_prefix("boot-").and_then(base32_id::parse).is_some()
+    };
+    listed(root).into_iter().filter(of_a_boot).collect()
+}
+
 /// The directories of `cell` on the disk at `root`, each named by the cell and a copy of its own,
 /// which its daemon draws: tests read a cell's files there, as a daemon opens cells by their IDs
 /// alone (board 14305).
 pub fn cell_dirs(root: &std::path::Path, cell: cladefs::CellId) -> Vec<std::path::PathBuf> {
-    let tenant = root.join("cells").join(base32_id::Padded(cell.tenant).to_string());
-    let entries = match std::fs::read_dir(&tenant) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
-        Err(err) => panic!("listing {}: {err}", tenant.display()),
-    };
-    let paths = entries.map(|entry| entry.unwrap().path());
+    let tenant = base32_id::Padded(cell.tenant).to_string();
     let of = |path: &std::path::PathBuf| {
         let name = path.file_name().unwrap().to_str().unwrap();
         cladefs_core::copies::parse(name).is_some_and(|(id, _)| id == cell.id)
     };
-    paths.filter(of).collect()
+    let boots = boot_dirs(root).into_iter();
+    boots.flat_map(|boot| listed(&boot.join("cells").join(&tenant))).filter(of).collect()
 }
 
 /// The one directory of `cell` on the disk at `root`.

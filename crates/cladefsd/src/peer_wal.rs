@@ -1058,8 +1058,7 @@ async fn drain_one_orphan(
     let Some(disk) = pool.disks().first() else {
         return;
     };
-    let root = disk.cells_dir.parent().unwrap_or(&disk.cells_dir);
-    let scratch = root.join(local_cell::peer_wal::PEER_WAL_SUBDIR).join(format!(
+    let scratch = disk.boot_dir.join(local_cell::peer_wal::PEER_WAL_SUBDIR).join(format!(
         "orphan-drain-{}-{}-{}",
         base32_id::Padded(cell.tenant),
         base32_id::Padded(cell.id),

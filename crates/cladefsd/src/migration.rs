@@ -87,9 +87,6 @@ pub enum TargetFault {
     PieceDamaged,
     /// Has the target refuse the cell it is asked to move.
     Refuses(Errno),
-    /// Holds a source's aborts that found no offer, before they read the cell's head, for as long as
-    /// it is armed.
-    AbortLooked,
 }
 
 #[cfg(madsim)]

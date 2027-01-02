@@ -3,16 +3,17 @@
 // found in the LICENSE file.
 
 //! What a daemon started afresh on a copy of a host's disk and bucket (a shadow) computes, held
-//! against what the live daemon holds (board 15001, doc-24's "Reopening anywhere"): the comparison
-//! shared by `madsim/reopen.rs`, whose docs say what is compared and what is left out, and
-//! `Op::CheckReopenEquivalence`.
+//! against what the live daemon holds (board 15001, doc-24's "Reopening anywhere"): its cells from
+//! the bucket alone, and its part cache from the disk. The comparison shared by `madsim/reopen.rs`,
+//! whose docs say what is compared and what is left out, and `Op::CheckReopenEquivalence`.
 
 use super::cluster::{Cluster, ClusterState, HostSeat, boot_cluster_host};
 use super::config::{BucketFaultLevel, ClusterConfig};
-use super::coverage_guards::SimCellKind;
+use super::coverage_guards::{SimCellKind, SimFsync};
 use super::executor::{ExecCtx, connect_guest_of, open_cell_of};
 use super::model::is_loss_error;
 use super::observer::Outcome;
+use super::rpc::{TakeSpec, take_cell_req};
 use bucket_cell::cell::Kind;
 use bucket_cell::object_bucket::ObjectBucket;
 use cladefs::cladefsd::Daemon;
@@ -29,9 +30,12 @@ use std::time::Duration;
 /// world takes well under a second.
 pub const SHADOW_WITHIN: Duration = Duration::from_secs(60);
 
+/// The capacity a shadow takes a cell with that failed on the live daemon, which says none of it.
+const FAILED_CAPACITY: u64 = 64 << 20;
+
 /// What the workload knows of a cell it has open, as a check compares it: whether its state is
-/// decided (its last commit told done at rest, with nothing written, freed or failed since), and
-/// whether the cell itself is durable, which a fresh daemon drops if not.
+/// decided (its last commit told uploaded, with nothing written, freed, versioned or failed since),
+/// and whether the bucket is known to have the cell, which a fresh daemon may not know if not.
 #[derive(Clone, Copy, Debug)]
 pub struct Decided {
     pub state: bool,
@@ -41,14 +45,11 @@ pub struct Decided {
 /// Where a host keeps what the comparison tells apart.
 #[derive(Clone, Debug)]
 pub struct Disks {
-    /// Each disk's root: its cells are in `cells`, its POSIX WAL in `wal`.
+    /// Each disk's root: what a daemon has of its cells there is in the directory of its boot, and
+    /// its POSIX WAL in `wal`.
     pub roots: Vec<PathBuf>,
     /// The part cache's directory on each disk, in its shards' order.
     pub part_cache: Vec<PathBuf>,
-    /// Whether a cell may be being handed over as they are compared, or what a hand-over that failed
-    /// left cleared later: a copy it brought is then no finding yet. Whoever says so checks that none
-    /// stays ([`left_over`]).
-    pub still_moving: bool,
 }
 
 /// The directories on a disk listed as `disk` that a hand-over brought, and that are not known to be
@@ -70,12 +71,7 @@ fn marked<'a>(disk: &'a BTreeMap<PathBuf, host_fs::mem::Stat>, marker: &str) -> 
 }
 
 /// What makings, removals and hand-overs that failed left on the disks of the host of `node`, for
-/// nobody.
-pub async fn left_over(node: &madsim::runtime::NodeHandle) -> Result<Vec<String>, String> {
-    left_over_except(node, &BTreeMap::new(), 0).await.map(|(left, _)| left)
-}
-
-/// Like [`left_over`], exempting ONLY genuinely still-pending `staged` offers matching
+/// nobody, exempting ONLY genuinely still-pending `staged` offers matching
 /// `copies::fate`'s `Fate::Wait` predicate (`said.swaps.is_some_and(|s| head_swaps <= s)` and
 /// `said.target == 0 || said.target == host_boot_id`) for lost-disk persistent cells in
 /// `pending_heads` (pre-copy markers without `swaps` and obsolete offers are never exempted).
@@ -129,11 +125,10 @@ pub async fn left_over_except(
 /// A daemon booted on a copy of a live host's disk and bucket.
 pub struct Shadow {
     pub node: madsim::runtime::NodeHandle,
+    pub ip: IpAddr,
     pub daemon: Arc<Daemon>,
     /// Its disk as the live daemon left it, before its boot.
     pub before: BTreeMap<PathBuf, host_fs::mem::Stat>,
-    /// The placement token of the host it shadows.
-    pub token: u64,
 }
 
 impl Shadow {
@@ -146,21 +141,21 @@ impl Shadow {
         disks: &Disks,
         unpolled_shred_ok: &BTreeSet<CellId>,
     ) -> Result<Vec<String>, String> {
-        let Shadow { node: shadow, daemon, before, token } = self;
+        let Shadow { node: shadow, ip, daemon, before } = self;
         // Its files on disk as its boot left them, before opening cells reads into the small cache and
         // evicts valid cached objects.
         let after_boot = host_fs::walk_disk(shadow.id());
         // Keep the shadow's new guests alive until we read its state.
-        let cells: Vec<(CellId, Option<Kind>)> = (held.cells.iter())
-            .map(|(&cell, live)| (cell, live.kind))
-            .chain(held.failed.keys().map(|&cell| (cell, None)))
+        let cells: Vec<(CellId, Option<Kind>, u64)> = (held.cells.iter())
+            .map(|(&cell, live)| (cell, live.kind, live.capacity))
+            .chain(held.failed.keys().map(|&cell| (cell, None, FAILED_CAPACITY)))
             .collect();
-        let opening = daemon.clone();
+        let (opening, ip) = (daemon.clone(), *ip);
         let mut found = Vec::new();
         let opened = shadow
             .spawn(async move {
                 let mut opened = Vec::new();
-                for (cell, kind) in cells {
+                for (cell, kind, capacity) in cells {
                     let guest = match connect_guest_of(&opening, cell.tenant).await {
                         Ok(guest) => guest,
                         Err(errno) => {
@@ -174,7 +169,11 @@ impl Shadow {
                         // One of no kind, made before cells had kinds, is any.
                         Some(Kind::Disk) | None => SimCellKind::Disk,
                     };
-                    let open = open_cell_of(&guest, cell, kind);
+                    let open = async {
+                        // Over any host's placement: the bucket is the shadow's alone.
+                        taken_from_the_bucket(ip, u64::MAX, cell, (kind, capacity)).await?;
+                        open_cell_of(&guest, cell, kind).await
+                    };
                     let open = madsim::time::timeout(SHADOW_WITHIN, open).await;
                     let open = open.unwrap_or(Err(Errno::ETIMEDOUT));
                     opened.push((cell, open, Some(guest)));
@@ -191,24 +190,9 @@ impl Shadow {
         let after = host_fs::walk_disk(shadow.id());
         for (cell, open, _) in &opened {
             let known = decided.get(cell);
-            // A cell not durable yet is a fresh daemon's to drop (`ENOENT`, board 7420): one the
-            // workload has open says whether it is; one it closed, its close settling it, may not be
-            // yet. Not a local fork whose head its making created, being made still, of the host's
-            // placement: its directory and its head hold all its making goes on from, which a fresh
-            // daemon's opening finishes (board 17659); refused, it is stranded, its head and
-            // reference kept for good.
+            // A cell whose head its making has yet to create is none to a fresh daemon: one the
+            // workload has open says whether the bucket has it; of one it closed it may not know.
             if let (Err(Errno::ENOENT), None | Some(Decided { cell: false, .. })) = (open, known) {
-                let (checking, id, token) = (daemon.clone(), *cell, *token);
-                let being_made = async move { checking.head_being_made(id, token).await };
-                match shadow.spawn(being_made).await {
-                Ok(Ok(false)) => continue,
-                Ok(Ok(true)) => found.push(format!(
-                    "cell {cell}, a fork whose head is being made, did not open on a fresh daemon \
-                     (ENOENT): its making stranded"
-                )),
-                Ok(Err(why)) => found.push(format!("cell {cell}'s head, on a fresh daemon: {why}")),
-                Err(err) => found.push(format!("cell {cell}'s head, on a fresh daemon: {err}")),
-            }
                 continue;
             }
             // Only excuse `EROFS` when the snapshot bucket head itself proves the cell was ended
@@ -283,6 +267,31 @@ impl Shadow {
     }
 }
 
+/// Has the daemon at `ip`, which as it starts has no cell, take `cell` from the bucket with `token`, as
+/// the control plane, which knows its `capacity`, has a host do.
+pub async fn taken_from_the_bucket(
+    ip: IpAddr,
+    token: u64,
+    cell: CellId,
+    (kind, capacity): (SimCellKind, u64),
+) -> Result<(), Errno> {
+    let taking = take_cell_req(TakeSpec {
+        tenant: cell.tenant,
+        cell: cell.id,
+        capacity,
+        kind,
+        fsync: SimFsync::Ordered,
+        token,
+        force_drop_wal: false,
+    });
+    let connected = cladefs::cladefsd::control::connect(super::cluster::control_at(ip)).await;
+    let mut daemon = connected.map_err(|_| Errno::ECONNREFUSED)?;
+    let taken = daemon.create_cell(taking).await;
+    // Unanswered, if the daemon went meanwhile.
+    let refused = |status| cladefs::cladefsd::control::errno(&status).unwrap_or(Errno::ECONNRESET);
+    taken.map(drop).map_err(refused)
+}
+
 /// The cell directories on the disks of `node`'s host that a crash or a failure cut the making of
 /// short, and no caller will ask for: those whose description doesn't name their cell, and the
 /// ephemeral, whose IDs their calls minted.
@@ -340,8 +349,7 @@ impl Disks {
             true => vec![root.join("nvme-part-cache")],
             false => roots.iter().map(|disk| disk.join("part-cache")).collect(),
         };
-        // `heal.rs` checks that none stays.
-        Self { roots, part_cache, still_moving: true }
+        Self { roots, part_cache }
     }
 }
 
@@ -399,7 +407,7 @@ impl ExecCtx {
         let unpolled_shred_ok = self.unpolled_shred_ok_on(h);
         let compared = match served(|| state.daemon(h), SHADOW_WITHIN).await {
             Ok(daemon) => {
-                let shadow = Shadow { node: shadow.clone(), daemon, before, token: u64::from(h) };
+                let shadow = Shadow { node: shadow.clone(), ip: seat.ip, daemon, before };
                 shadow
                     .compared(&held, &decided, &Disks::of(&root, &config), &unpolled_shred_ok)
                     .await
@@ -548,7 +556,6 @@ fn compare_cells(live: &Held, shadow: &Held, decided: &BTreeMap<CellId, Decided>
             }
         };
         differ("kind", format!("{:?}", held.kind), format!("{:?}", again.kind));
-        differ("capacity", held.capacity.to_string(), again.capacity.to_string());
         // The workload's own cells say whether they are decided; any other a writer has open, the
         // workload knows nothing of.
         if !decided.get(cell).is_some_and(|decided| decided.state) {
@@ -759,12 +766,15 @@ fn thrown_away(
     let within = |name: &str| -> Vec<PathBuf> {
         disks.roots.iter().map(|root| relative(&root.join(name))).collect()
     };
-    let cells = within("cells");
     // Per-disk POSIX WALs (`<disk>/wal`) rotate segments and prealloc files on boot.
     let wal_dirs = within("wal");
-    // What it keeps of others' Peer WALs is its process's: gone with it, by design.
-    let peer_wals = within("peer-wal");
-    let kept: Vec<PathBuf> = live.open.iter().map(|dir| relative(dir)).collect();
+    // What a daemon has of its cells, and of others' Peer WALs, goes with it.
+    let of_a_boot = |path: &Path| {
+        (disks.roots.iter())
+            .filter_map(|root| path.strip_prefix(relative(root)).ok())
+            .filter_map(|within| within.components().next()?.as_os_str().to_str())
+            .any(|name| name.starts_with("boot-"))
+    };
     let busy_cache = live.part_cache.as_ref().is_some_and(|cache| cache.bytes.is_none());
     let shards = &disks.part_cache;
     let shard_roots: Vec<PathBuf> = shards.iter().map(|dir| relative(dir)).collect();
@@ -793,20 +803,12 @@ fn thrown_away(
             .collect(),
         None => Vec::new(),
     };
-    let staged = staged(before);
     let removed = before.keys().filter(|path| {
         let in_shard = shard_roots.iter().any(|dir| path.starts_with(dir));
         let checked = if in_shard { after_boot } else { after };
         !checked.contains_key(*path)
     });
     let unaccounted = removed.filter(|path| {
-        // A cell's own files: compared as its state, above. A copy that a hand-over brought is not a
-        // cell's.
-        let staged = staged.iter().any(|dir| path.starts_with(dir));
-        let of_a_cell = cells.iter().any(|cells| {
-            path.strip_prefix(cells).is_ok_and(|within| within.components().nth(1).is_some())
-        });
-        let kept = kept.iter().any(|dir| path.starts_with(dir));
         let uninitialized = uninitialized_shards.iter().any(|dir| path.starts_with(dir));
         let cache_busy = busy_cache && cache_parts.iter().any(|dir| path.starts_with(dir));
         let in_wal = wal_dirs.iter().any(|dir| path.starts_with(dir));
@@ -820,15 +822,7 @@ fn thrown_away(
                 })
             })
         });
-        let of_a_peer = peer_wals.iter().any(|dir| path.starts_with(dir));
-        !((of_a_cell && !staged)
-            || (staged && disks.still_moving)
-            || kept
-            || uninitialized
-            || cache_busy
-            || in_wal
-            || of_a_peer
-            || evicted)
+        !(of_a_boot(path) || uninitialized || cache_busy || in_wal || evicted)
     });
     // A directory removed with what it held: said once.
     let mut said: Vec<&PathBuf> = Vec::new();
