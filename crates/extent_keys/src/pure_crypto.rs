@@ -203,6 +203,7 @@ static HOST_GCM: OnceLock<HostGcm> = OnceLock::new();
 
 /// Has `host` seal and open from now on. The first one given stays.
 pub fn set_host_gcm(host: HostGcm) {
+    // Each seals the same bytes, so it is no error that another one came first.
     let _ = HOST_GCM.set(host);
 }
 

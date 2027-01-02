@@ -597,7 +597,8 @@ mod tests {
             },
             open: |key, iv, aad, in_out, tag| {
                 let iv = Nonce::assume_unique_for_key(*iv);
-                let plain = sealing(key).open_in_place_separate_tag(iv, Aad::from(aad), tag, in_out);
+                let plain =
+                    sealing(key).open_in_place_separate_tag(iv, Aad::from(aad), tag, in_out);
                 Some(plain.is_ok())
             },
         }

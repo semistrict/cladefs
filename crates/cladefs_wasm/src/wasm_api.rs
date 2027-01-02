@@ -1198,6 +1198,7 @@ thread_local! {
 #[wasm_bindgen(js_name = "setHostGcm")]
 pub fn set_host_gcm(seal: Function, open: Function) {
     HOST_GCM.with(|host| {
+        // The first ones given stay, as `extent_keys::set_host_gcm` has it: no error to tell of.
         let _ = host.set((seal, open));
     });
     extent_keys::set_host_gcm(HostGcm { seal: host_seal, open: host_open });
@@ -1225,6 +1226,7 @@ fn call_host(
         let view = unsafe { Uint8Array::view(tag) };
         args.push(&view);
     }
+    // A host that throws has changed nothing, and then the module does the work itself.
     HOST_GCM.with(|host| function(host.get()?).apply(&JsValue::NULL, &args).ok())
 }
 
