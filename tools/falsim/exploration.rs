@@ -1609,7 +1609,7 @@ fn peer_wal_reachability() -> Result<()> {
         "(for _ in 1 2; do sleep 0.1; cladefsctl --socket /run/cladefsd/control.sock --timeout 10 \
          sync {id}; done) >/dev/null 2>&1 & "
     );
-    let (mut bursts, mut attempt, mut stopped) = (0, 0u64, None);
+    let (mut bursts, mut attempt, mut stopped) = (0, 0u64, None::<String>);
     while bursts < 2 {
         // Each burst adds to what is read back: enough of them were tried under faults by then.
         if attempt < 6 {
@@ -1636,7 +1636,11 @@ fn peer_wal_reachability() -> Result<()> {
             // Opening a cell again mends one that an error stopped for good: say so, as nothing
             // else would show it.
             falsim_device::probe("peer_wal_commits_resumed_after_reopening");
-            eprintln!("peer_wal_reachability: {id} took commits again once reopened: {said}");
+            // The report keeps no console, but the name of each goal reached: the error is in one.
+            let why = said.lines().filter(|line| !line.starts_with("COMMIT_ACK "));
+            let why = why.flat_map(str::split_whitespace).collect::<Vec<_>>().join("_");
+            let why: String = why.chars().take(600).collect();
+            falsim_device::sometimes(&format!("peer_wal_resumed_after_reopening:{why}"), true);
         }
         // A failpoint's error is meant to stop it, and says so in what the cell's daemon logged.
         if refused && !said.contains("buggify failpoint") && room.acker_is_gone() == Some(false) {
