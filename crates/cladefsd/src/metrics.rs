@@ -756,6 +756,14 @@ fn render_rest(daemon: &Daemon, mut out: String, mut laps: Laps) -> String {
             let _ = writeln!(out, "{name}{{device=\"{device}\"}} {value}");
         }
     }
+    single(
+        &mut out,
+        "cladefsd_disks_offline_at_boot",
+        "gauge",
+        "Configured disks that failed as the daemon booted, and that it serves without until it is \
+         started again.",
+        daemon.disk_pool().map_or(0, |pool| pool.degraded().len() as u64),
+    );
 
     laps.lap("host disks");
     for (name, value) in cladefs_core::stats::stats().named() {

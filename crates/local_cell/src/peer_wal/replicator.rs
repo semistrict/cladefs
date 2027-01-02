@@ -113,12 +113,16 @@ impl Backlog {
 struct Sending {
     to: Arc<TrackedStream>,
     record: (u64, u64),
+    /// Whether the record waited for room on the peer first.
+    waited: bool,
 }
 
 impl Sending {
     /// Sends `record`, which this counts.
     async fn append(self, record: &Placed) -> Result<(), PeerWalError> {
-        self.to.stream.append(Arc::clone(&record.record)).await
+        self.to.stream.append(Arc::clone(&record.record)).await?;
+        bucket_cell::buggify::sometimes("peer_wal.sent_after_waiting_for_room", self.waited);
+        Ok(())
     }
 }
 
@@ -179,7 +183,7 @@ impl TrackedStream {
     fn sending(self: &Arc<Self>, record: &Placed, bytes: u64) -> Sending {
         let record = (record.record.segment, bytes);
         self.backlog().sending.push(record);
-        Sending { to: Arc::clone(self), record }
+        Sending { to: Arc::clone(self), record, waited: false }
     }
 
     fn peer(&self) -> &WalPeer {
@@ -262,6 +266,22 @@ enum ReplicatePlan {
     ColdOnly,
     /// A peer the record goes to has no room for it yet.
     Full,
+}
+
+impl ReplicatePlan {
+    /// Notes whether the record waited for room before it goes to the plan's peers, if any.
+    fn note_waited(&mut self, waited: bool) {
+        match self {
+            Self::Attached(sending) | Self::HandoffOldOnly { old: sending, .. } => {
+                sending.waited = waited;
+            }
+            Self::HandoffDual { old, new_stream } => {
+                old.waited = waited;
+                new_stream.waited = waited;
+            }
+            Self::NeedAttach | Self::ColdOnly | Self::Full => {}
+        }
+    }
 }
 
 struct Shared {
@@ -984,7 +1004,7 @@ impl PeerWalReplicator {
             let changed = self.state_changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            let plan = match self.plan_replicate(record, bytes, true) {
+            let mut plan = match self.plan_replicate(record, bytes, true) {
                 ReplicatePlan::NeedAttach => {
                     if self.ensure_attached().await? {
                         self.plan_replicate(record, bytes, false)
@@ -995,7 +1015,7 @@ impl PeerWalReplicator {
                 other => other,
             };
             if !matches!(plan, ReplicatePlan::Full) {
-                bucket_cell::buggify::sometimes("peer_wal.sent_after_waiting_for_room", waited);
+                plan.note_waited(waited);
                 return Ok(Some(plan));
             }
             if !waited {

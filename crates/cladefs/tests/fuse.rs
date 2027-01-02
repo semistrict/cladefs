@@ -285,6 +285,47 @@ fn a_second_writer_is_refused() {
     drain(&daemon, &mountpoint);
 }
 
+/// Of a cell with several directories here that no hand-over marks, as a disk that was offline leaves
+/// one while the cell leaves the host and comes back, `cell.json` is that of the one its head names:
+/// a VM process that has the cell open is its writer.
+#[test]
+#[ignore = "root's: mounts FUSE for every user (scripts/test-fuse-disks.sh)"]
+fn a_cells_meta_is_of_the_directory_its_head_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut hosts = Hosts::new(dir.path());
+    let (mut daemon, mountpoint) = hosts.daemon(FuseSync::Local);
+    let cell = disk_cell(&mut daemon, CAPACITY);
+    let current = daemon.cell_path(cell);
+    drain(&daemon, &mountpoint);
+    // The same host's disk, its daemon started again: the cell, and older ones of it, eight, as
+    // whichever is listed first was taken.
+    let (before, after) = (dir.path().join("host1"), dir.path().join("host2"));
+    std::fs::create_dir(&after).unwrap();
+    let copied = |from: &Path, to: &Path| {
+        run("cp", &["-a", from.to_str().unwrap(), to.to_str().unwrap()]);
+    };
+    copied(&before.join("disk0"), &after.join("disk0"));
+    let tenant = after.join(current.parent().unwrap().strip_prefix(&before).unwrap());
+    for _ in 0..8 {
+        let older = cladefs_core::copies::path(&tenant, cell, cladefs_core::copies::draw());
+        copied(&current, &older);
+    }
+
+    let (mut daemon, mountpoint) = hosts.daemon(FuseSync::Local);
+    let vm = daemon.open(cell);
+    let meta = std::fs::read(file(&mountpoint, cell, "cell.json")).unwrap();
+    let meta: serde_json::Value = serde_json::from_slice(&meta).unwrap();
+    assert_eq!(meta["writer"], "other", "{meta}");
+    drop(vm);
+    daemon.wait_closed(cell);
+    // No whole drain: these older ones, of the epoch the cell has still, say of no commit of theirs
+    // that it is uploaded, as one that the cell left since wouldn't be asked.
+    let inner = &daemon.inner;
+    let left = inner.block_on(drain_daemon(inner, Duration::from_secs(5))).unwrap_err();
+    assert_eq!(left.unuploaded, 8, "{left}");
+    assert!(!inner.fuse_mounted());
+}
+
 /// RAII guard that creates a sibling cgroup v2 leaf with `memory.high` set, moves the current
 /// process into it so both the FUSE daemon (workers + page-cache flushers) and writers experience
 /// real kernel direct reclaim and throttling without memcg OOM-kills, and restores the original

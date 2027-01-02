@@ -438,6 +438,17 @@ fn agent_exec_with_retry(host_addr: &str, timeout_ms: u64, cmd: &str) -> AgentRe
     }
 }
 
+/// The keys `bucket` has now at the S3 server `s3`, of `cell` alone.
+pub fn cell_keys(s3: &str, bucket: &str, cell: &str) -> Result<Vec<String>> {
+    let prefix = cell.parse::<CellId>().map_err(|err| anyhow!("{cell:?}: {err}"))?.prefix();
+    match fetch_bucket_keys(&parse_http_endpoint(s3)?, bucket)? {
+        FetchKeysOutcome::Keys(keys) => {
+            Ok(keys.into_iter().filter(|key| key.contains(&prefix)).collect())
+        }
+        FetchKeysOutcome::BucketMissing => bail!("no bucket {bucket} at {s3}"),
+    }
+}
+
 /// Classify a failed `cladefs-cluster-audit host` output into a Falsim failure ID.
 pub fn classify_host_failure(out: &str) -> &'static str {
     if out.contains("FD_LEAK_CORRUPT") {

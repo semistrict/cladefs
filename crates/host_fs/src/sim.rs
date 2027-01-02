@@ -409,6 +409,13 @@ pub mod faults {
         fail(node, dir, super::Fails::Adding);
     }
 
+    /// cladefs: has the disk mounted at `dir` on simulated node `node` be read-only from now on, as
+    /// ext4 leaves one whose journal it aborted, until [`revive_disk`]: each call that would change
+    /// what is under it, or opens a file to, fails with `EROFS`, and what is there reads as it did.
+    pub fn make_read_only(node: madsim::task::NodeId, dir: &std::path::Path) {
+        fail(node, dir, super::Fails::Changing);
+    }
+
     fn fail(node: madsim::task::NodeId, dir: &std::path::Path, fails: super::Fails) {
         let host = (super::current_sim(), Some(node));
         let dir = super::components(dir);
@@ -419,7 +426,7 @@ pub mod faults {
     }
 
     /// cladefs: has the disk at `dir` on `node` that [`kill_disk`] killed, or that is
-    /// full ([`fill_disk`]), serve again, all it held as it was.
+    /// full ([`fill_disk`]) or read-only ([`make_read_only`]), serve again, all it held as it was.
     pub fn revive_disk(node: madsim::task::NodeId, dir: &std::path::Path) {
         let host = (super::current_sim(), Some(node));
         let dir = super::components(dir);
@@ -1175,6 +1182,8 @@ enum Fails {
     Every(i32),
     /// Those that add to what it holds, with `ENOSPC`: it is full.
     Adding,
+    /// Those that change what it holds, with `EROFS`: it is read-only.
+    Changing,
 }
 
 /// cladefs: fails a call on what is at the components `at` if a dead disk of the current
@@ -1182,7 +1191,7 @@ enum Fails {
 fn dead(at: &[OsString]) -> io::Result<()> {
     failing(at, |fails| match fails {
         Fails::Every(code) => Some(code),
-        Fails::Adding => None,
+        Fails::Adding | Fails::Changing => None,
     })
 }
 
@@ -1190,6 +1199,12 @@ fn dead(at: &[OsString]) -> io::Result<()> {
 /// holds it ([`faults::fill_disk`]).
 fn full(at: &[OsString]) -> io::Result<()> {
     failing(at, |fails| (fails == Fails::Adding).then_some(libc::ENOSPC))
+}
+
+/// cladefs: fails a call changing what is at the components `at` if a read-only disk of the current
+/// host holds it ([`faults::make_read_only`]).
+fn read_only(at: &[OsString]) -> io::Result<()> {
+    failing(at, |fails| (fails == Fails::Changing).then_some(libc::EROFS))
 }
 
 /// Fails with the `errno` that `of` says of a disk of the current host's that a test failed and that
@@ -1251,7 +1266,10 @@ fn injected(what: std::fmt::Arguments<'_>, code: i32) -> io::Error {
 /// the simulation's own calls never.
 fn faulted(what: std::fmt::Arguments<'_>, adds_at: Option<&[OsString]>) -> io::Result<()> {
     use madsim::rand::Rng as _;
-    adds_at.map_or(Ok(()), full)?;
+    if let Some(at) = adds_at {
+        read_only(at)?;
+        full(at)?;
+    }
     let Some(fail) = drawn(|odds| odds.fail) else { return Ok(()) };
     let mut rng = madsim::rand::thread_rng();
     if !rng.gen_bool(fail.min(1.0)) {
@@ -1453,6 +1471,9 @@ impl OpenOptions {
                 if self.write && stat.dir {
                     return Err(errno(libc::EISDIR));
                 }
+                if self.write || self.append || self.truncate {
+                    read_only(&components(path))?;
+                }
                 if self.truncate && !stat.dir && stat.len > 0 {
                     faulted(format_args!("truncating {}", path.display()), None)?;
                     fs.set_len(inode, 0)?;
@@ -1543,6 +1564,7 @@ impl File {
         assert_may_block("File::set_len");
         record_op_at(OpKind::MutMeta, &self.at);
         self.with(|fs| {
+            read_only(&self.at)?;
             let adds = len > fs.data(self.inode)?.len() as u64;
             faulted(
                 format_args!("setting inode {}'s length to {len}", self.inode),
@@ -1625,6 +1647,7 @@ impl File {
             if offset >= fs.data(self.inode)?.len() as u64 {
                 return Ok(());
             }
+            read_only(&self.at)?;
             faulted(format_args!("punching inode {} at {offset}", self.inode), None)?;
             fs.punch(self.inode, offset, len)
         })
@@ -1782,6 +1805,7 @@ pub fn remove_file(path: impl AsRef<Path>) -> io::Result<()> {
     record_op_path(OpKind::MutMeta, path);
     dead_at(path)?;
     with(|fs| {
+        read_only(&components(path))?;
         faulted(format_args!("removing {}", path.display()), None)?;
         fs.remove(path, false)
     })
@@ -1794,6 +1818,7 @@ pub fn remove_dir(path: impl AsRef<Path>) -> io::Result<()> {
     record_op_path(OpKind::MutMeta, path);
     dead_at(path)?;
     with(|fs| {
+        read_only(&components(path))?;
         faulted(format_args!("removing the directory {}", path.display()), None)?;
         fs.remove(path, true)
     })
@@ -1806,6 +1831,7 @@ pub fn remove_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
     record_op_path(OpKind::MutMeta, path);
     dead_at(path)?;
     with(|fs| {
+        read_only(&components(path))?;
         faulted(format_args!("removing {} and all in it", path.display()), None)?;
         fs.remove_all(path)
     })
@@ -1820,6 +1846,8 @@ pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
     dead_at(to)?;
     one_disk(from, to)?;
     with(|fs| {
+        read_only(&components(from))?;
+        read_only(&components(to))?;
         faulted(format_args!("renaming {} to {}", from.display(), to.display()), None)?;
         fs.rename(from, to)
     })
