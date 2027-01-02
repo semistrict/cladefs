@@ -502,10 +502,39 @@ async fn a_cell_that_lost_commits_is_not_moved() {
     assert_eq!(refused.code(), tonic::Code::DataLoss, "{refused:?}");
     assert!(scene.has_directory(1).await && !scene.has_directory(2).await);
 
-    // Dropped, it goes once its bucket has what is left of it.
-    scene.bucket.hold_writes(None);
+    // Dropped, it goes, its bucket out of reach still.
     scene.drop_cell().await.unwrap();
     assert!(!scene.has_directory(1).await);
+}
+
+/// A host drops its copy of a cell at once, its bucket out of reach: with the commits that the bucket
+/// lacks, if the cell is in memory to upload them, or with none such.
+#[madsim::test]
+async fn a_cell_is_dropped_though_its_bucket_is_out_of_reach() {
+    for uploaded in [false, true] {
+        let scene = Scene::kept_in_the_bucket().await;
+        let mut vm = scene.vm(1).await;
+        vm.write().await;
+        promptly(scene.sync()).await.unwrap();
+        if uploaded {
+            let memory = vm.goes();
+            madsim::time::sleep(SETTLED).await;
+            scene.bucket.hold_writes(Some(|_| true));
+            scene.drop_cell().await.unwrap();
+            assert!(!scene.has_directory(1).await);
+            scene.bucket.hold_writes(None);
+            assert_eq!(scene.vm(2).await.missing(&memory).await, [0; 0]);
+            continue;
+        }
+        scene.bucket.hold_writes(Some(post_copy::holds_data));
+        vm.write().await;
+        let memory = vm.goes();
+        madsim::time::sleep(SETTLED).await;
+        scene.drop_cell().await.unwrap();
+        assert!(!scene.has_directory(1).await);
+        scene.bucket.hold_writes(None);
+        assert_eq!(scene.vm(2).await.missing(&memory).await, [2]);
+    }
 }
 
 /// Nor is such a cell said to be in its bucket, once what is left of it is: not until a VM opens it,

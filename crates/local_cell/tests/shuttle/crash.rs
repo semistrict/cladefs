@@ -19,11 +19,14 @@ mod rounds;
 
 use super::config;
 use local_cell::{MemDir, Rules, set_rules};
-use rounds::{Kept, ROUNDS, closing, same, twice};
+use rounds::{Kept, closing, same, twice};
 use shuttle::Runner;
 use shuttle::future::block_on;
 use shuttle::scheduler::RandomScheduler;
 use std::sync::{Arc, Mutex};
+
+/// How many closing rounds run.
+const ROUNDS: u64 = 300;
 
 /// Round `round` of `run`, in a directory whose cell does I/O on threads of its own, under
 /// Shuttle, on a random schedule seeded by the round: what it returned.

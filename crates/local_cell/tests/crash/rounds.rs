@@ -20,8 +20,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const BLOCK: usize = 4096;
 pub const CELL: bucket_cell::layout::CellId = bucket_cell::layout::test_cell(3);
-/// How many closing rounds the tests run.
-pub const ROUNDS: u64 = 300;
 const STEPS: usize = 200;
 /// The operations of a workload that its round's file system may fail from.
 pub const FAILING: u64 = 600;

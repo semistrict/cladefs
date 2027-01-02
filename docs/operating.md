@@ -129,7 +129,7 @@ The same goes for a forced deletion, a node that dies, and a pod evicted for goi
 
 **An exit status of `1` can't be repaired afterwards.**
 The commits were in the daemon that exited, and no other reads them from its disk.
-The daemon's log names the cells (`draining: commits of cells ... are on this host's disk alone`): a `WAL` cell's next host reads the tail from its backup peer, and an `ORDERED` cell goes on from its last upload.
+The daemon's log names the cells (`draining: commits of cells ... are on this host alone`): a `WAL` cell's next host reads the tail from its backup peer, and an `ORDERED` cell goes on from its last upload.
 Other failures name no cell: a commit lost earlier (`draining: ...` lines of their own), a replica not released, or a connection left past the bound.
 So ship the logs off the pod, those of level `info` too, and alert on every ended host whose last `cladefsd` container never logged `drained in ...: every cell closed`.
 That is the one sign of a clean drain, and its absence also covers a daemon killed before it could say anything.
@@ -1032,7 +1032,7 @@ What to do with each outcome:
 | `FinishCellHandover` succeeds | Where `ReceiveCellHandover` put it, or a later move since, which may be back to the source; the copy that this plan left is gone for good | Nothing more: the move is over. |
 | `FinishCellHandover` fails with `EBUSY` | On the source: it has yet to move | Call `ReceiveCellHandover` until it succeeds, then ask again. |
 | `FinishCellHandover` fails with `EAGAIN` | No longer on the source, whose copy is in use for a moment | Ask again. |
-| `FinishCellHandover` fails with `ESTALE` | As its head says. The host asked has no copy that this plan left, and the cell didn't move by this plan, or is back on that host, or the call went to the target; or the host that got it was decommissioned, and the source keeps its copy | Nothing: no copy that this plan left is in the way. |
+| `FinishCellHandover` fails with `ESTALE` | As its head says. The host asked has no copy that this plan left, and the cell didn't move by this plan, or is back on that host, or the call went to the target | Nothing: no copy that this plan left is in the way. |
 | `FinishCellHandover` fails otherwise, or never answers | As its head says; the source may still have the copy that this plan left | Ask again. |
 | `StartCellHandover`, `PreCopyCellHandover` or `ReceiveCellHandover` fails otherwise, or never answers | As its head says | Ask again with the same arguments, or call `AbortCellHandover` on the source, as often as it takes to get one of the answers below. |
 | `AbortCellHandover` succeeds | On the source, and no late move can land; on no host if the source's daemon restarted since the plan was made | Open it on the source, or move it by a fresh plan. If the daemon restarted, place a persistent cell again with `CreateCell`, on any host; an ephemeral one is lost, and opening it fails with `ENOENT`. |

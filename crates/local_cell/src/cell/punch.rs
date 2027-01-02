@@ -32,7 +32,7 @@ pub(super) struct LocalPunchState {
     /// Whole-part byte ranges whose `FALLOC_FL_PUNCH_HOLE` failed transiently or was deferred by
     /// a read pin; retried on the next wake so transient errors never disable reclamation.
     pending_reclaim: BTreeSet<(u64, u64, u64)>,
-    /// The last commit when `punch_dead_local_segments` last looked at every segment.
+    /// The last commit that `punch_dead_local_segments` looked up to when it last looked at every segment.
     last_scanned: u64,
 }
 
@@ -377,7 +377,12 @@ impl<D: Dir> LocalCell<D> {
             return Ok(0);
         }
         crate::upload::blocking(|| -> Result<u64, Error> {
-            let committed = self.lock().epoch;
+            // Past what the records for its backup peer were made of, they are yet to be read from
+            // these files ([`LocalCell::capture`]), dead parts and all.
+            let committed = {
+                let state = self.lock();
+                state.recorded().map_or(state.epoch, |recorded| recorded.min(state.epoch))
+            };
             // Step 0: Retry any previously deferred/failed punch ranges outside `self.state()`.
             let mut punched_bytes: u64 = 0;
             let retry_ranges: Vec<(SegmentId, u64, u64)> = {
@@ -427,7 +432,8 @@ impl<D: Dir> LocalCell<D> {
                 bool,
             ) = {
                 let mut state = self.state()?;
-                let mut iter = state.wal.queued_segments().iter().peekable();
+                let queued = state.wal.queued_segments().iter();
+                let mut iter = queued.take_while(|q| q.last_commit <= committed).peekable();
                 // Preserve continuation state across any skipped taken prefix so the untaken
                 // ending segment of a split continuation is NEVER eligible for punching (H1).
                 let mut prev_taken_cont = false;

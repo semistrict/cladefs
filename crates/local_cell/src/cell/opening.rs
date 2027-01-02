@@ -24,9 +24,11 @@ impl<D: Dir> Recovering<D> {
         self.dir.host()
     }
 
-    /// Goes by nothing that its directory has: the cell moved on without it, or may have.
+    /// Goes by nothing that its directory has: the cell moved on without it, or may have. Nor does any
+    /// later opening here, should this one fail.
     pub fn without_index(mut self) -> Self {
         self.index = None;
+        self.dir.set_index(None);
         self
     }
 
@@ -103,6 +105,9 @@ impl<D: Dir> Recovering<D> {
                             index.start.map(epoch_of),
                             index.segments.len()
                         );
+                        // Before its files go: failing from here on, this leaves none that a later
+                        // opening would miss.
+                        dir.set_index(None);
                         keep_indexed(&*dir, cell.id, None)?;
                         // A number past theirs for the next, as their names were used.
                         index = CellIndex { next: index.next, ..CellIndex::default() };
@@ -236,8 +241,8 @@ impl<D: Dir> Recovering<D> {
         // cladefs: the versions its log's segments cut, which its cell's head names once their
         // segments are acknowledged (TASK-476).
         let cuts = version_cuts(&wal);
-        // Nothing fails from here on: an opening that did left the directory as its index has it, to
-        // be opened again. Open, the cell is what its memory says.
+        // Nothing fails from here on: an opening that did left the directory as its index has it, if it
+        // has one still, to be opened again. Open, the cell is what its memory says.
         let unreferenced = framer::remove_files(&*dir, leaving);
         dir.set_index(None);
         let queue = Queue::new(wal.start(), queued);

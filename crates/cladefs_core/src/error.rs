@@ -90,21 +90,6 @@ impl Error {
                 .is_some_and(|err| err.kind() == std::io::ErrorKind::WouldBlock)
         })
     }
-
-    /// Whether the failure is a permanent Peer WAL backup restart
-    /// (`bucket_cell::Error::WalRestarted`, i.e. the backup peer restarted with a new incarnation
-    /// and wiped its process-scoped NVMe WAL) that waiting/retrying cannot resolve.
-    pub fn is_wal_restarted(&self) -> bool {
-        self.0.chain().any(|cause| {
-            matches!(
-                cause.downcast_ref::<bucket_cell::Error>(),
-                Some(bucket_cell::Error::WalRestarted { .. })
-            ) || matches!(
-                cause.downcast_ref::<local_cell::upload::Failure>(),
-                Some(local_cell::upload::Failure::Bucket(bucket_cell::Error::WalRestarted { .. }))
-            )
-        })
-    }
 }
 
 /// cladefs: an uploader's failure, or an opening's (`local_cell::upload`): its errno, as cladefs's

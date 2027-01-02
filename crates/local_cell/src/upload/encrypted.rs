@@ -7,6 +7,8 @@
 //! encrypted, and refused in the clear, or copied to another's key; a host's fetchers reading them
 //! under the keys of the cells it serves.
 
+mod on_a_peer;
+
 use super::*;
 use crate::{BucketData, Described, Description, File, MemDir};
 use bucket_cell::cell;

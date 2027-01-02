@@ -13,8 +13,8 @@ use crate::framing::{self, Look, Seen};
 use crate::held::{HeldParts, Hold};
 use crate::kept::{self, Kept, KeptExtents};
 use crate::layout::{
-    Change, Data, Description, EXTENTS, Extent, Piece, Place, SEGMENTS, SegmentId, add_piece,
-    cell_dir, create_cell_dirs, extent_path, open_extent_path, open_segment_path, segment_path,
+    Change, Data, Description, Extent, Piece, Place, SegmentId, add_piece, cell_dir,
+    create_cell_dirs, extent_path, open_extent_path, open_segment_path, segment_path,
 };
 use crate::pool::{Turn, spawn_turns};
 use crate::queue::{Queue, Queued};
@@ -684,8 +684,8 @@ pub struct Unmade;
 
 /// cladefs: what the bucket holds of the cell it opens (doc-14, Opening a cell; TASK-165.9): its
 /// state, as recovery found it once its writer took its head, what the writer found taking it
-/// ([`bucket_cell::TakenCell`]), the head, which the cell's write-ahead log is put after, and its
-/// writer's chain there, which stamps the cell's footers from then on; or, for a version, its state
+/// ([`bucket_cell::TakenCell`]), the head, which the segments that the cell closed with are put
+/// after, and its writer's chain there, which stamps the cell's footers from then on; or, for a version, its state
 /// alone, which nothing writes. And the host's cache of the bucket's objects, if it has one, which
 /// what the bucket acknowledged of the cell's goes into. cladefs: and the cell's keys, its cell's
 /// and its ancestors' DEKs, which its segments and extents stored on their own are encrypted and
@@ -715,7 +715,7 @@ pub const UNKEPT_DEK: [u8; 32] = [0x7e; 32];
 
 impl Opening {
     /// The opening of `cell`, which the bucket holds nothing of: no commit of it there, and a
-    /// writer's chain from its first segment, of epoch 0. Its cell's write-ahead log
+    /// writer's chain from its first segment, of epoch 0. What its cell closed with
     /// follows only if it never had anything acknowledged ([`bucket_cell::Error::Diverged`]):
     /// a cell of the tests' own, of a bucket it never reaches. cladefs: encrypted under
     /// [`UNKEPT_DEK`]: every cell is encrypted (TASK-411.28), and one kept nowhere has no record to

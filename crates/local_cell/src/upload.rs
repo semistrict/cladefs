@@ -2859,6 +2859,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             // of a cell whose head names this directory still: nobody but its writer, and the backup
             // peer of that writer's commits, added any since.
             let whole = recovering.is_indexed() && found.is_in(self.options.copy);
+            // Another directory's since: what this one has is older.
+            let moved_on = found.copy != self.options.copy;
             // Refuse WAL-level cells BEFORE key unwrap and BEFORE `head::take` on hosts without
             // Peer WAL enabled so a non-WAL host never fences a live writer before failing.
             let is_wal_cell = self.options.fsync == bucket_cell::layout::Fsync::Wal
@@ -2909,17 +2911,26 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 }
                 true => (None, None),
             };
-            Ok((read, before, _pre_ring, whole))
+            Ok((read, before, _pre_ring, (whole, moved_on)))
         };
-        let ((read, before, _pre_ring, whole), ()) =
+        let ((read, before, _pre_ring, (whole, moved_on)), ()) =
             cancel.run(futures::future::try_join(read_and_recover, probed)).await?;
+        // Forgotten before the taking, which has the head name this directory: an opening that fails
+        // after it would otherwise leave the next to take what is here for all that the bucket lacks
+        // (rule `skip_peer_only_if_whole`).
+        let recovering = if moved_on { recovering.without_index() } else { recovering };
         // cladefs: its head taken by this placement, in one conditional write that gives the cell
         // what it lacks (TASK-515): a new cell's KEK from the host's pool, wrapped by its tenant's
         // ahead (every cell is encrypted, TASK-411.28), its DEK, and the kind of the cell, unless
         // it is of another (`OtherKind`, doc-20). Not a version's, which no writer
         // takes, and any number of hosts open at once. A cell with no head is no cell: its maker
         // makes it, before its cell opens (`lifecycle::create`), and no taking does.
-        let taking = self.taking(holder, placement, recovering.kind());
+        let mut taking = self.taking(holder, placement, recovering.kind());
+        if whole {
+            // What is here is whole for as long as nobody else takes the cell: whoever does before this
+            // taking lands has it refused.
+            taking.still = head::Still::Here;
+        }
         // cladefs: this host's own taking of the cell, which its last opening here left, the
         // head's still, its object unwritten since: gone on from with no take, which would wait out
         // the head's last write on GCS (board 16305). Nor of another placement's token, nor when

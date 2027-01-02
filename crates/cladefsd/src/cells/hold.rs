@@ -79,11 +79,7 @@ pub(crate) async fn check_whole(daemon: &Daemon, path: &Path) -> Result<(), Cell
     unclaimed(daemon, path).await?;
     match host_fs::blocking_async(|| daemon.host.local().lost_commits(path)).await {
         None => Ok(()),
-        Some(lost) => Err(CellError {
-            errno: Errno::EIO,
-            reason: Some(lost.to_string()),
-            wal_restarted: false,
-        }),
+        Some(lost) => Err(CellError { errno: Errno::EIO, reason: Some(lost.to_string()) }),
     }
 }
 
@@ -130,6 +126,37 @@ pub(super) async fn hold_given_up(
         if ending {
             let refused = |err| error_of(format_args!("deleting {}", path.display()), err);
             live.delete().await.map_err(refused)?;
+        }
+    }
+    give_up_held(daemon, path, &hold).await?;
+    Ok(AloneHold { _hold: hold })
+}
+
+/// How long the close of a cell that is dropped may take over its last requests of its bucket, which
+/// lose nothing by being cut short.
+const LAST_REQUESTS: Duration = Duration::from_secs(2);
+
+/// Holds the cell at `path`, which nothing has open, for its directory to go while its bucket goes on:
+/// closed if it was in memory, waiting for no upload. Commits its bucket lacks go with it, unless
+/// somebody had it upload them first. With none such, it has [`LAST_REQUESTS`] to tell its bucket that
+/// it closed, as any cell does.
+///
+/// `EBUSY`, and the cell as it was, if it is offered to another host, whose move may land yet, or never:
+/// this may be all there is of its last commits. Or if a hand-over that isn't done brought it.
+pub(super) async fn hold_dropped(
+    daemon: &Arc<Daemon>,
+    path: &Path,
+) -> Result<AloneHold, CellError> {
+    let hold = Arc::new(hold_within(daemon, path, CLOSE_WAIT).await?);
+    crate::copies::refuse_handed_over(daemon, path)?;
+    if let Some(live) = hold.cell() {
+        if live.is_offered() {
+            return Err(Errno::EBUSY.into());
+        }
+        if live.is_uploaded() == Ok(true) {
+            let closing = tokio::time::timeout(LAST_REQUESTS, close_held(daemon, &hold));
+            // However it ended, or if it hasn't: what there is of it in memory is given up next.
+            let _ = closing.await;
         }
     }
     give_up_held(daemon, path, &hold).await?;

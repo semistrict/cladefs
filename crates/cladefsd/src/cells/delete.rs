@@ -59,8 +59,8 @@ async fn delete_alone(
     let _held = match whole {
         // Ended in its bucket first if it is in memory: its commits need go nowhere then.
         true => hold_given_up(daemon, &path, true).await?,
-        // All it has is uploaded, its copy here alone going.
-        false => hold_alone_within(daemon, &path, CLOSE_WAIT).await?,
+        // Its copy here alone goes, with what its bucket lacks.
+        false => hold_dropped(daemon, &path).await?,
     };
     bucket_cell::buggify::maybe_yield("cells::delete_alone").await;
     let deleted = match whole {
@@ -68,13 +68,7 @@ async fn delete_alone(
             let token = || cladefs_core::host_cell::token_on(&daemon.host);
             cladefs_core::host_cell::delete_on(&daemon.host, &path, token).await
         }
-        false => {
-            // Offered to another host, whose move may land yet, or never: this may be all there is
-            // of its last commits. What ends its branch too ends the offer with it. Or brought by a
-            // hand-over that isn't done.
-            crate::copies::refuse_handed_over(daemon, &path)?;
-            cladefs_core::host_cell::drop_on(&daemon.host, &path).await
-        }
+        false => cladefs_core::host_cell::drop_on(&daemon.host, &path).await,
     };
     deleted.map_err(|err| error_of(format_args!("deleting {}", path.display()), err))?;
     no_cell_any_more(daemon, &path);

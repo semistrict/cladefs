@@ -940,17 +940,7 @@ mod tests {
     /// commit sequence number is higher (ci-d20afa1e `madsim_distributed_swarm`).
     #[tokio::test]
     async fn a_takeover_drops_what_an_older_writer_closed_with_of_a_higher_commit_seq() {
-        // `dir` holds an epoch-2 writer's commits 1..=5, none of them the bucket's.
-        let (dir, bucket) = (directory(), Bucket { segments: 0, ..Bucket::at(0) });
-        let recovering = LocalCell::recover(dir.clone(), DESCRIPTION).unwrap();
-        let stale = recovering.open(OPTIONS, bucket.opening(2)).unwrap();
-        for commit in 1..=5 {
-            stale.write(ExtentId::new(CELL.id, commit), 0, &[2; BLOCK as usize]).await.unwrap();
-            stale.commit(None).await.unwrap();
-        }
-        stale.close().await.unwrap();
-        drop(stale);
-        assert!(!closed(&dir).is_empty());
+        let (dir, bucket) = closed_behind().await;
 
         // The backup peer holds epoch 3's commit 1 (lower sequence number 1 < 5, newer epoch 3 > 2).
         let peer = Peer::giving(segment_epoch(3, 2, [1]), false);
@@ -958,6 +948,50 @@ mod tests {
         holds(&cell, 1..=1, "after an older writer");
         cell.close().await.unwrap();
         assert_eq!(bucket.with_closed(&dir).state.last_commit, Some(tag(3, 1)));
+    }
+
+    /// An opening finds that the cell moved on without what this host closed it with, and drops that:
+    /// cut short by what fails on its host's disk, after any change it makes there, it leaves the cell to
+    /// be opened all the same.
+    #[tokio::test]
+    async fn an_opening_cut_short_as_it_drops_what_the_cell_moved_on_without_is_made_again() {
+        for operations in 0.. {
+            let ((dir, _), moved_on) = (closed_behind().await, Bucket::at(IN_BUCKET));
+            let open = || {
+                let recovering = LocalCell::recover(dir.clone(), DESCRIPTION)?;
+                recovering.open(OPTIONS, moved_on.opening(3))
+            };
+            dir.fail_after(Some(operations));
+            let cut_short = open();
+            let failed = dir.has_failed();
+            dir.fail_after(None);
+            let cell = match cut_short {
+                Ok(cell) => cell,
+                Err(_) => open().unwrap_or_else(|err| panic!("after {operations}: {err:#}")),
+            };
+            assert_eq!(cell.last_commit().unwrap(), IN_BUCKET, "after {operations}");
+            cell.discard().await;
+            if !failed {
+                assert!(operations > 0, "it changed nothing on its disk");
+                return;
+            }
+        }
+    }
+
+    /// A host's directory of the cell that it closed with an epoch-2 writer's commits 1..=5, none of them
+    /// the bucket's, which is as returned.
+    async fn closed_behind() -> (MemDir, Bucket) {
+        let (dir, bucket) = (directory(), Bucket { segments: 0, ..Bucket::at(0) });
+        let recovering = LocalCell::recover(dir.clone(), DESCRIPTION).unwrap();
+        let writer = recovering.open(OPTIONS, bucket.opening(2)).unwrap();
+        for commit in 1..=5 {
+            writer.write(ExtentId::new(CELL.id, commit), 0, &[2; BLOCK as usize]).await.unwrap();
+            writer.commit(None).await.unwrap();
+        }
+        writer.close().await.unwrap();
+        drop(writer);
+        assert!(!closed(&dir).is_empty());
+        (dir, bucket)
     }
 
     /// A cell's writer, and what it wrote that its cell holds, by extent.

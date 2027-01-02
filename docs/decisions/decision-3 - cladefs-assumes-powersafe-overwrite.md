@@ -24,6 +24,12 @@ cladefs assumes powersafe overwrite of the disks it runs on: a power loss during
 The crash models hold to it: a block cut short as garbage is garbage only in the bytes its write changes (`host_fs::crash::garbled`, and `MemDir`'s).
 `host_fs`'s `a_crash_damages_no_byte_a_write_leaves_as_it_was` tests it.
 
+## Since 2027-01-02
+
+A cell's state is in its daemon's memory alone, and nothing reads a cell's files after a crash: there is no segment log on a disk any more, no recovery from one, and no `MemDir` crash model.
+No cell relies on this decision any more.
+The crash model of `host_fs`'s simulated disks still holds to it.
+
 ## Consequences
 
 - Logs are appended through the page cache as before: no padding of each flush to a sector boundary, and no change to how logs are written.

@@ -21,35 +21,47 @@ mod rounds;
 
 use kept::{CUT_ROUNDS, KEPT_ROUNDS, cut, kept};
 use local_cell::MemDir;
-use rounds::{Kept, ROUNDS, closing, same, twice, versioning};
+use rounds::{Kept, closing, same, twice, versioning};
+
+/// How many closing rounds run of each kind of cell, and how many of cells that make versions: each round
+/// takes about a second on a busy host.
+const CLOSING_ROUNDS: u64 = 100;
+const VERSIONING_ROUNDS: u64 = 50;
 
 /// cladefs: each round runs twice, at once, and its two runs leave the same directories: a round is a
 /// function of its seed alone, so that a round that failed fails again, and a round that passed says
 /// what it seems (TASK-79.79).
-#[tokio::test(flavor = "multi_thread")]
-async fn a_cell_closed_opens_as_of_its_last_commit() {
-    for kept in [Kept::Persistent, Kept::Ephemeral] {
-        let mut whole = 0;
-        for round in 0..ROUNDS {
-            let (first, second) =
-                twice(async || closing(round, MemDir::serial(), kept).await).await;
-            assert_eq!(first.whole, second.whole, "round {round}");
-            same(round, &first.left, &second.left);
-            whole += first.whole as u64;
-        }
-        // Every round whose disk failed nothing, and some of the others: not all.
-        assert!((ROUNDS / 3..ROUNDS * 9 / 10).contains(&whole), "{whole} {kept:?} rounds whole");
+async fn closes_as_of_its_last_commit(kept: Kept) {
+    let mut whole = 0;
+    for round in 0..CLOSING_ROUNDS {
+        let (first, second) = twice(async || closing(round, MemDir::serial(), kept).await).await;
+        assert_eq!(first.whole, second.whole, "round {round}");
+        same(round, &first.left, &second.left);
+        whole += first.whole as u64;
     }
+    // Every round whose disk failed nothing, and some of the others: not all.
+    let some = CLOSING_ROUNDS / 3..CLOSING_ROUNDS * 9 / 10;
+    assert!(some.contains(&whole), "{whole} rounds whole");
     // cladefs: and the workloads' commits spanned segments, sealing extents in those filled between
     // commits (TASK-92.41): with segments that never filled, none did.
     let spanning = local_cell::commits_spanning_segments();
-    assert!(spanning > ROUNDS, "{spanning} commits spanned segments in {ROUNDS} rounds");
+    assert!(spanning > CLOSING_ROUNDS, "{spanning} spanned segments in {CLOSING_ROUNDS} rounds");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cell_closed_opens_as_of_its_last_commit() {
+    closes_as_of_its_last_commit(Kept::Persistent).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ephemeral_cell_closed_opens_as_of_its_last_commit() {
+    closes_as_of_its_last_commit(Kept::Ephemeral).await;
 }
 
 /// cladefs: a cell making versions has them once closed and opened again (TASK-476).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cell_closed_opens_with_its_versions() {
-    for round in 0..ROUNDS / 3 {
+    for round in 0..VERSIONING_ROUNDS {
         versioning(round).await;
     }
 }

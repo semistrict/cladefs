@@ -93,7 +93,7 @@ pub(super) async fn finished<T: Send + 'static>(
     let ended = cladefs_core::caller::until_gone(task).await.ok_or(Errno::ECONNABORTED)?;
     ended.map_err(|err| {
         log::error!("cladefsd: {doing}: {err}");
-        CellError { errno: Errno::EIO, reason: Some(err.to_string()), wal_restarted: false }
+        CellError { errno: Errno::EIO, reason: Some(err.to_string()) }
     })
 }
 
@@ -317,15 +317,6 @@ pub(crate) fn go_on_uploading(daemon: &Arc<Daemon>, path: &Path, wait: Duration)
                 Ok(()) => return,
                 Err(why) => why,
             };
-            if why.wal_restarted && tries.draining() {
-                bucket_cell::buggify::probe("unattended_drain_wal_restarted");
-                log::error!(
-                    "cladefsd: drain giving up on {}: its backup peer restarted with a new \
-                     incarnation ({why}); recover via declare-wal-lost or --force-drop-wal",
-                    path.display()
-                );
-                return;
-            }
             log::warn!("cladefsd: uploading what {} alone has, for later: {why}", path.display());
             drop(daemon);
             tries.again().await;

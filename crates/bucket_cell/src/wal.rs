@@ -2,21 +2,20 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! cladefs's own: a host's write-ahead log of a cell (doc-14): its closed segments not yet
+//! cladefs's own: the log of a cell that its host keeps in memory (doc-14): its closed segments not yet
 //! acknowledged, each stamped by its writer's chain, the very object it is to be in the bucket. A
 //! segment is in the log before its upload starts, so that every segment that may land in the
 //! writer's name is the log's; one leaves it once acknowledged.
 //!
-//! A writer taking the cell over, here after a crash or elsewhere, puts the log after the
+//! A writer that takes a cell which closed on its host, or moved there, puts the log after the
 //! cell's end ([`Wal::rebase`]), as the head it took names it (doc-7, The head; TASK-407), by
 //! commits: the log keeps its start, the cell's last commit before its first segment, and the
 //! cell's last commit says how far the log landed. If it is one of the log's, the log's segments
 //! to it are the cell's; if it is that one, or the start, the rest are stamped again on the new
 //! writer's chain, after the head's end; otherwise another writer's commits moved the cell on,
-//! and the log diverged ([`Error::Diverged`]): its commits, never acknowledged, are lost once
-//! `cladefsctl take` drops it. By commits, not by the keys the head names: a log stamped again on a
-//! writer's chain is kept so in memory alone (TASK-165.9), a crash after finding it stamped as
-//! before, at the keys of none of what landed. A head names a writer's segments only between its
+//! and the log diverged ([`Error::Diverged`]): its commits, never acknowledged, are lost. By
+//! commits, not by the keys the head names: a log stamped again on a writer's chain is so in its
+//! uploads alone (TASK-165.9), its files as they were stamped before. A head names a writer's segments only between its
 //! commits, so that the log keeps a commit whole until the cell has it whole.
 
 use crate::Error;
@@ -53,7 +52,7 @@ pub struct Rebased<T> {
     pub landed: Vec<(Footer, T)>,
 }
 
-/// A host's write-ahead log of a cell: its start, the cell's last commit before its first
+/// The log of a cell that its host keeps: its start, the cell's last commit before its first
 /// segment, which the guest's history goes on from; then its segments, in order, by their footers,
 /// with what the host keeps of each, `T`: its data, or the files holding it.
 #[derive(Clone, Debug)]
@@ -68,7 +67,7 @@ impl<T> Wal<T> {
         Self { start, segments: VecDeque::new() }
     }
 
-    /// cladefs: the log a host's disk held, after `start`, of `segments`, in order, stamped as they
+    /// cladefs: the log that a cell closed with, after `start`, of `segments`, in order, stamped as they
     /// were, which needn't follow each other: what follows the cell is the log's commits, and
     /// [`Wal::rebase`] stamps it anew (TASK-165.9).
     pub fn of(start: Option<u64>, segments: impl IntoIterator<Item = (Footer, T)>) -> Self {
@@ -140,9 +139,7 @@ impl<T> Wal<T> {
     /// rather than failing partway), and either (1) `taken.last_commit` is an exact commit tag
     /// from inside one of our local segments (trailing commits in the local WAL were never
     /// peer-acked or S3-acked), or (2) our local WAL ends at an earlier commit of the exact same
-    /// writer epoch (`writer_of(head) == writer_of(last)` and `epoch_of(head) < epoch_of(last)`,
-    /// e.g. an unsynced `Fsync::Wal` disk lost tail commits on crash that the backup peer uploaded
-    /// to the bucket).
+    /// writer epoch (`writer_of(head) == writer_of(last)` and `epoch_of(head) < epoch_of(last)`).
     ///
     /// Because `writer_of` is the bucket-fenced writer epoch (unique to one writer), `wal_peer` is
     /// cleared only after all peer-acked commits are cold in the bucket, and every answered commit

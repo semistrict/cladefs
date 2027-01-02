@@ -104,7 +104,12 @@ impl Host {
         // change nothing a guest reads, take commit numbers the workload's model, by its own
         // commits' numbers, has no place for. The simulation's relocations profile crashes hosts
         // relocating, its oracle collapsing their commits (`sim`'s `applied`).
+        // Each opening is by a placement of its own. By the same one, it may go on from the taking that
+        // an opening before it left this process (`takings`), its head's version the same still: but so
+        // may another copy's of the bucket be ([`Host::reach`]), which count their versions alike.
+        static PLACEMENTS: AtomicU64 = AtomicU64::new(1);
         let options = upload::Options {
+            token: PLACEMENTS.fetch_add(1, SeqCst),
             interval,
             checkpoint_every: CHECKPOINT_EVERY,
             relocate: false,
