@@ -501,22 +501,19 @@ impl PeerWalReplicator {
         stream.close(!maybe_named).await;
     }
 
-    /// Lets go of the streams of a hand-off or a failover that this writer can't end any more, each
-    /// peer's replica left to it: a peer that hears nothing of that takes the writer for one that
-    /// will, and never ends its own drain. Commits wait for S3 from then on, and fail as it does.
-    fn leave_unfinished(&self) {
-        let left = {
-            let ctrl = &mut self.lock_state().ctrl;
-            match ctrl {
-                Ctrl::Failover { old_stream, .. } => old_stream.take().into_iter().collect(),
-                Ctrl::Handoff { .. } => match std::mem::replace(ctrl, Ctrl::Detached) {
-                    Ctrl::Handoff { old, new_stream, .. } => vec![old, new_stream],
-                    _ => Vec::new(),
-                },
-                Ctrl::Attached { .. } | Ctrl::Detached => Vec::new(),
-            }
-        };
-        // Their end is what the peers hear.
+    /// Lets go of every stream, each peer's replica left to it, if `why` says that another took the
+    /// cell, which this writer can do nothing for any more: a peer that hears nothing of that takes
+    /// the writer for one that will, and never ends its own drain.
+    ///
+    /// Not for another reason. A write of this writer's that names a peer may land still, as none
+    /// can once another wrote the head, and that peer, its stream ended, would sweep the replica as
+    /// one the head doesn't name.
+    fn leave_if_taken(&self, why: &bucket_cell::Error) {
+        if !matches!(why, bucket_cell::Error::Fenced | bucket_cell::Error::Deleted) {
+            return;
+        }
+        let left = std::mem::replace(&mut self.lock_state().ctrl, Ctrl::Detached);
+        // The streams' end is what the peers hear.
         drop(left);
     }
 
@@ -663,7 +660,9 @@ impl PeerWalReplicator {
     /// never mutate `<C>head` after close.
     pub fn uploads_ended(&self, why: Failure) {
         self.stop_background();
-        self.leave_unfinished();
+        if let Failure::Bucket(why) = &why {
+            self.leave_if_taken(why);
+        }
         self.cold.end(why);
     }
 
@@ -1359,9 +1358,12 @@ impl PeerWalReplicator {
             if !self.wait_cold_or_closing(target).await {
                 return;
             }
-            if let Some(Ok(swapped)) =
-                self.clear_on_head(self.head.swap_wal_peer(Some(draining_peer), None)).await
-            {
+            let cleared =
+                self.clear_on_head(self.head.swap_wal_peer(Some(draining_peer), None)).await;
+            if let Some(Err(why)) = &cleared {
+                self.leave_if_taken(why);
+            }
+            if let Some(Ok(swapped)) = cleared {
                 {
                     let mut g =
                         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1381,8 +1383,6 @@ impl PeerWalReplicator {
                     );
                 }
                 old.close(true).await;
-            } else if !self.is_closing() {
-                self.leave_unfinished();
             }
             return;
         };
@@ -1527,6 +1527,7 @@ impl PeerWalReplicator {
             Ok(false) => self.abort_handoff_to_failover(draining_peer, old),
             Err(err) => {
                 log::warn!("peer WAL: handoff swap_wal_peer failed: {err}");
+                self.leave_if_taken(&err);
                 self.abort_handoff_to_failover(draining_peer, old);
             }
         }
@@ -1633,14 +1634,14 @@ impl PeerWalReplicator {
             return;
         }
 
-        let Some(Ok(swapped)) =
-            self.clear_on_head(self.head.swap_wal_peer(Some(failed_peer.clone()), None)).await
-        else {
-            // Closing, its close clears the head, or the uploader that ended lets go of it.
-            if !self.is_closing() {
-                self.leave_unfinished();
-            }
-            return;
+        let swapped = match self
+            .clear_on_head(self.head.swap_wal_peer(Some(failed_peer.clone()), None))
+            .await
+        {
+            Some(Ok(swapped)) => swapped,
+            Some(Err(why)) => return self.leave_if_taken(&why),
+            // Closing, which clears the head itself.
+            None => return,
         };
         let old_stream = {
             let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2365,6 +2366,46 @@ mod tests {
         assert!(!rep.ensure_attached().await.unwrap());
         let again = client.streams.lock().unwrap().get("peer1:9100").unwrap().clone();
         assert!(!again.dropped.load(Ordering::Acquire), "the head names it");
+    }
+
+    /// The uploader ends as a hand-off's head write is out: the peers, which sweep what the head
+    /// doesn't name once their streams end, keep them unless another took the cell, as the write may
+    /// land.
+    #[tokio::test]
+    async fn an_uploader_that_ends_leaves_a_handoffs_peers_only_once_taken_from() {
+        for taken in [false, true] {
+            let head = Arc::new(MockHead::default());
+            let client = Arc::new(MockClient {
+                peers: vec!["peer1:9100".into(), "peer2:9100".into()],
+                streams: Mutex::new(HashMap::new()),
+                on_open: Mutex::default(),
+                recovery_limit: crate::peer_wal::MAX_RECOVERY_BYTES,
+            });
+            let cell = CellId { tenant: 1, id: 81 + u64::from(taken) };
+            let rep =
+                PeerWalReplicator::new(cell, 1, 0, client.clone(), head.clone(), Arc::new(|_| {}));
+            rep.replicate(rec(1)).await.unwrap();
+            let (_answer, held) = tokio::sync::oneshot::channel();
+            *head.hold_next_swap.lock().unwrap() = Some(held);
+            let stream = |peer| client.streams.lock().unwrap().get(peer).unwrap().clone();
+            stream("peer1:9100").drain_tx.lock().unwrap().as_ref().unwrap().trigger();
+            settle().await;
+            rep.note_cold_ack(1, Some(0));
+            settle().await;
+            assert_eq!(head.current_wal_peer().unwrap().addr, "peer2:9100", "the write is out");
+
+            rep.uploads_ended(match taken {
+                true => bucket_cell::Error::Fenced.into(),
+                false => Failure::msg("its disk failed"),
+            });
+            settle().await;
+            for peer in ["peer1:9100", "peer2:9100"] {
+                // The client's own, and this one: the writer's would be a third.
+                let ended = Arc::strong_count(&stream(peer)) == 2;
+                assert_eq!(ended, taken, "{peer}, taken from: {taken}");
+                assert!(!stream(peer).dropped.load(Ordering::Acquire), "{peer}");
+            }
+        }
     }
 
     #[test]

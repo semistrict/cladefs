@@ -475,6 +475,7 @@ async fn an_attach_whose_answer_is_lost_keeps_the_peer_the_head_names() {
             cut.send_replace(Some(writer_node));
         }
     });
+    let (heard_tx, heard_rx) = futures::channel::oneshot::channel();
     let _writer = node(1).spawn(async move {
         let g = guest().await;
         assert!(open_cell_retrying(&g, cell).await);
@@ -484,6 +485,7 @@ async fn an_attach_whose_answer_is_lost_keeps_the_peer_the_head_names() {
         // The peer isn't the head's as far as its writer knows, and the taker then fences it.
         let ended = g.commit(cladefs::Commit::Ordered).await;
         assert!(ended.is_err(), "a commit was answered by a peer its writer never attached");
+        heard_tx.send(()).unwrap();
         std::future::pending::<()>().await;
         g.close();
     });
@@ -514,6 +516,8 @@ async fn an_attach_whose_answer_is_lost_keeps_the_peer_the_head_names() {
         "host {taker} took the cell from host 1: {took:?}; its head named host {peer}, whose \
          replica ended so: {fate:?}"
     );
+    let heard = madsim::time::timeout(Duration::from_secs(60), heard_rx).await;
+    heard.expect("SETUP: the writer never hears that its attach failed").unwrap();
     assert_never_asked_to_drop(&recorder, writer_node, id, &named).await;
 }
 
@@ -588,6 +592,8 @@ async fn a_taker_taken_from_is_not_told_of_a_loss() {
     const HOSTS: u8 = 4;
     let _latency = WalLatencyGuard::nvme();
     let (bucket, reach) = Reach::world();
+    // The late taker reaches the peer, and is refused by it alone.
+    bucket_cell::buggify::disable();
     let (nodes, _roots) = hosts_keeping(HOSTS, &bucket, Kept::peer_wal(HOSTS));
     let _ended = crate::Ended(nodes.iter().map(|n| n.id()).collect());
     let node = |host: u8| nodes[usize::from(host) - 1].clone();
@@ -633,7 +639,8 @@ async fn a_taker_taken_from_is_not_told_of_a_loss() {
 
     let refused = taking.await.unwrap().expect_err("a taker taken from has the cell");
     eprintln!("OUTCOME late taker: {}", refused.message());
-    assert!(!refused.message().contains("no longer has them"), "nothing is lost: {refused}");
+    let errno = cladefs::cladefsd::control::errno(&refused);
+    assert_eq!(errno, Some(cladefs::Errno::EROFS), "nothing is lost: {refused}");
     let lost = unread(&node(second), cell, expected).await;
     assert!(lost.is_empty(), "{lost:?}");
 }

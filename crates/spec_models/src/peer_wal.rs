@@ -514,9 +514,9 @@ pub struct State {
     /// True if an orphan drain ever took the cell away from a whole log of commits S3 lacked: one
     /// crash more, of the peer, would lose them.
     pub whole_log_disowned: bool,
-    /// The last CAS that landed unheard, its writer's epoch and the peer it named, which its writer
-    /// may hear of after another took the cell ([`PeerWalModel::traced_aborts`]).
-    pub landed: Option<PeerRef>,
+    /// Per-host peer that its CAS out now named as it landed unheard: what its writer may hear of
+    /// after another took the cell ([`PeerWalModel::traced_aborts`]).
+    pub landed: [Option<PeerRef>; NUM_HOSTS],
     /// Crash counter.
     pub crashes: u8,
 
@@ -576,7 +576,7 @@ impl State {
             gap_corrupted: self.gap_corrupted,
             take_refused: self.take_refused,
             whole_log_disowned: self.whole_log_disowned,
-            landed: self.landed.map(|p| p.permute(map)),
+            landed: perm.map(|old| self.landed[old].map(|p| p.permute(map))),
             crashes: self.crashes,
             w_steady_peer_ack: self.w_steady_peer_ack,
             w_zero_pause_handoff: self.w_zero_pause_handoff,
@@ -738,7 +738,7 @@ impl State {
             gap_corrupted: false,
             take_refused: false,
             whole_log_disowned: false,
-            landed: None,
+            landed: [None; NUM_HOSTS],
             crashes: 0,
             w_steady_peer_ack: false,
             w_zero_pause_handoff: false,
@@ -1741,12 +1741,13 @@ impl Model for PeerWalModel {
                     return None;
                 };
                 *cas_sent = true;
+                s.landed[idx(h)] = None;
             }
             Action::LandUnheard { h } => {
                 let peer = last.unheard(h)?;
                 s.name_peer(peer);
                 if self.traced_aborts {
-                    s.landed = Some(peer);
+                    s.landed[idx(h)] = Some(peer);
                 }
             }
             Action::HearTaken { h } => s.writer[idx(h)] = None,
@@ -1763,7 +1764,7 @@ impl Model for PeerWalModel {
                 };
                 if epoch == last.head_epoch {
                     s.name_peer(target);
-                } else if last.landed != Some(target) {
+                } else if last.landed[idx(h)] != Some(target) {
                     // Fenced!
                     s.writer[idx(h)] = None;
                     return Some(s);
@@ -2008,6 +2009,7 @@ impl Model for PeerWalModel {
                 };
                 // It lands unheard ([`Action::LandUnheard`]), or as `h` hears of it, or never.
                 *cas_sent = true;
+                s.landed[idx(h)] = None;
             }
             Action::LandHandoffCas { h, drop_lost } => {
                 let Some(WriterPhase::Serving {
@@ -2022,7 +2024,7 @@ impl Model for PeerWalModel {
                 };
                 if epoch == last.head_epoch {
                     s.name_peer(new_peer);
-                } else if last.landed != Some(new_peer) {
+                } else if last.landed[idx(h)] != Some(new_peer) {
                     s.writer[idx(h)] = None;
                     return Some(s);
                 }
