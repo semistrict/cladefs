@@ -511,6 +511,23 @@ impl<D: Dir> LocalCell<D> {
         piece: usize,
         mut fill: impl FnMut(u64, &mut [u8]),
     ) -> Result<(), Error> {
+        let fill = |at: u64, buf: &mut [u8]| {
+            fill(at, buf);
+            Ok(())
+        };
+        self.try_write_with(extent, offset, len, piece, fill).await
+    }
+
+    /// Writes as [`LocalCell::write_with`] does, but that `fill` may fail, and the write with it,
+    /// which then leaves nothing.
+    pub(super) async fn try_write_with(
+        &self,
+        extent: ExtentId,
+        offset: u64,
+        len: u64,
+        piece: usize,
+        mut fill: impl FnMut(u64, &mut [u8]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let write = self.begin_write(extent, offset, len).await?;
         let piece = (piece as u64 / SECTOR).max(1) * SECTOR;
         host_fs::blocking_async(|| -> Result<(), Error> {
@@ -519,7 +536,7 @@ impl<D: Dir> LocalCell<D> {
                 let mut at = 0;
                 while at < len {
                     let buf = &mut scratch[..(len - at).min(piece) as usize];
-                    fill(at, buf);
+                    fill(at, buf)?;
                     write.write_in_place(buf, at)?;
                     at += buf.len() as u64;
                 }

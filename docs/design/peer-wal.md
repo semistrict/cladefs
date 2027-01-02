@@ -124,12 +124,15 @@ For the cells still open then, `W` closes them, uploads the remaining tail to S3
 2. `T` executes `Take` on `<C>head`: `epoch: E -> E+1`, **preserving** `wal_peer = Some((E, B1, I1))` (`preserve_peer_on_take`).
 3. `T` calls `PeerWalFenceAndRead(cell, new_epoch = E+1, expected_incarnation = I1)` on `B1`.
 4. `B1` checks `self.incarnation == I1`, sets `promised_epoch[cell] = max(..., E+1)` **before** reading (`fence_before_read`), and streams back all records it holds, reading each as `T` takes it.
-5. `T` validates every record's MAC under the cell's keys as it comes, and that each extent stored on its own is the one the record names, whole; skips the segments S3 has; refuses a gap, between S3's log and `B1`'s or within `B1`'s; and writes the rest to its cell directory.
-   Neither host holds more than a few records in memory, however far S3 is behind.
-   - The records go where their segments' logs are, without the logs' headers, which are written last, once `T` has every record and the extents they name are durable: in order, each made durable, its records with it, before the next.
-     A log without its header is none, so a takeover that a crash or `B1`'s loss cuts short leaves nothing that `T`'s next opening of the cell takes for the cell's.
-   - A log of the cell that `T` has already stays until `T` knows that `B1` has more: `T` reads all of `B1`'s once first, only checking it, and then refuses a `B1` that gives less when read again.
-   - Whatever ends a takeover, `T` removes what it wrote; what a crash leaves goes before the next reads `B1`.
+5. `T` opens the cell as S3 has it, and makes `B1`'s commits again in the open cell, as ordinary commits, in their order, each with the number and the tag (so the epoch) that `W` gave it, and the cell's next sequence number after it that `W`'s had.
+   Until it has them all, the cell is nobody's: no reader, no writer and no uploader has it.
+   `T` validates every record's MAC under the cell's keys as it comes, and that each extent stored on its own is the one the record names, whole; passes over the commits S3 has; and refuses a gap, between S3's log and `B1`'s or within `B1`'s, and a commit of another writer's than `W`.
+   Neither host holds more than a few records in memory, however far S3 is behind: what a commit wrote goes to the cell's files, as any commit's does.
+   - None of it waits for `T`'s disk: `B1` keeps its replica until S3 has all of it, and `T`'s flushes meanwhile sync nothing.
+   - A commit that `B1` has only a part of was answered to nobody, and `T` drops it.
+     What its parts left open in the cell goes with an empty commit, `T`'s own first.
+   - A takeover that fails, or is dropped, closes the cell and removes what it wrote, and what a crash leaves goes before the next one opens the cell: `T`, or another host, takes it from the start.
+   - A log of the cell that `T` has already goes too, unless it is known to be whole (below): what the cell has past S3's end, `B1` alone says.
    - `B1` counts a segment's file on its disk until nobody reads it, so that one dropped or trimmed while a slow `T` reads it doesn't make room that isn't there.
    - A record that doesn't come for 30 s ends the takeover, which is refused as for a `B1` that is away; the takeover as a whole has no deadline.
 6. `T` **uploads the recovered tail to S3** in epoch `E+1` (`upload_before_clear`).

@@ -14,23 +14,9 @@ impl<D: Dir> Recovering<D> {
         self.bucket_ratchet = Some(ratchet);
     }
 
-    /// Underlying cell directory (for staging peer-recovered WAL segments before [`Self::reload_wal`]).
+    /// Its directory.
     pub(crate) fn dir(&self) -> &D {
         &*self.dir
-    }
-
-    /// Re-scans `self.dir` after peer WAL recovery has staged verified segment logs and own extents.
-    pub(crate) fn reload_wal(&mut self) -> Result<(), Error> {
-        self.wal = crate::wal::recover(&*self.dir, self.file.cell, None)?;
-        Ok(())
-    }
-
-    /// Removes the extents stored on their own, its write-ahead log holding nothing: no log names
-    /// them, as a takeover's that stopped before it made one.
-    pub(crate) fn drop_unlogged_extents(&self) -> Result<(), Error> {
-        ensure!(!self.has_wal(), "cell {}'s log may name extents of their own", self.file.cell);
-        let none = Extents::over(bucket_cell::recovery::Extents::new(), None, self.file.cell);
-        remove_unheld(&*self.dir, self.file.cell.id, &none, &BTreeSet::new())
     }
 
     /// The cell.
@@ -89,22 +75,6 @@ impl<D: Dir> Recovering<D> {
         let wal = self.wal();
         let mut commits = wal.segments().flat_map(|(footer, _)| &footer.contents.commits);
         commit == wal.start() || commit.is_some_and(|commit| commits.any(|&own| own == commit))
-    }
-
-    /// cladefs: whether its write-ahead log holds `commit`, a member's last (TASK-678's review): a
-    /// commit of `commit`'s writer at or past its place, or its start. A writer makes one sequence,
-    /// so a log holding a commit of its past `commit`'s place holds `commit` too. Its segments'
-    /// footers name only some of their commits, each segment's last: a log holding `commit` may be
-    /// found not to, which costs a take its seed, never its safety.
-    pub fn holds_commits(&self, commit: Option<u64>) -> bool {
-        use extent_frame::segment::{epoch_of, writer_of};
-        let Some(commit) = commit else { return true };
-        let segments = self.wal.segments.iter().map(|(footer, _)| &footer.contents);
-        let closing = self.wal.closing.values().flatten();
-        let mut commits = segments.chain(closing).flat_map(|contents| &contents.commits);
-        let of =
-            |own: u64| writer_of(own) == writer_of(commit) && epoch_of(own) >= epoch_of(commit);
-        self.wal.start.is_some_and(of) || commits.any(|&own| of(own))
     }
 
     /// The write-ahead log, as its directory holds it: stamped as it was.

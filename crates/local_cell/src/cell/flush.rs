@@ -338,15 +338,16 @@ impl<D: Dir> LocalCell<D> {
             .map(|(_, _, contents)| LogRecord::run_bytes(contents))
             .sum();
         let result = (|| -> Result<Vec<(SegmentId, LogRecord)>, Error> {
-            if self.peer_wal_capture.load(std::sync::atomic::Ordering::Acquire) {
-                // Peer WAL (`Fsync::Wal`, `docs/design/peer-wal.md`): capture `Runs::Held` records
-                // and any framed own extents without local `fdatasync`; durability comes from the
-                // backup peer's NVMe copy or object storage.
+            let captured = self.peer_wal_capture.load(std::sync::atomic::Ordering::Acquire);
+            if captured || self.is_taking_over() {
+                // Peer WAL (`Fsync::Wal`, `docs/design/peer-wal.md`): `Runs::Held` records, and no
+                // local `fdatasync`; durability comes from the backup peer's NVMe copy or object
+                // storage. Those a takeover makes again, a peer has: none is captured for another.
                 let records = self
                     .records(commits, Runs::Held(Default::default()))
                     .context("reading back runs for peer WAL replication")?;
                 let recorded = timed.phases.took(flush::DATA, started);
-                self.append_records_peer_wal(logs, &records)?;
+                self.append_records_peer_wal(logs, &records, captured)?;
                 timed.phases.took(flush::LOGS, recorded);
                 return Ok(records);
             }
@@ -512,12 +513,13 @@ impl<D: Dir> LocalCell<D> {
     }
 
     /// Peer WAL variant of [`Self::append_records`]: appends `Runs::Held` records without calling
-    /// local `fdatasync`, captures framed own extents, and queues [`crate::peer_wal::ReplicaRecord`]s
-    /// into `self.peer_wal_outbox`.
+    /// local `fdatasync`; and, if `captured`, captures framed own extents, and queues
+    /// [`crate::peer_wal::ReplicaRecord`]s into `self.peer_wal_outbox`.
     fn append_records_peer_wal(
         &self,
         logs: &mut Logs<D::File>,
         records: &[(SegmentId, LogRecord)],
+        captured: bool,
     ) -> Result<(), Error> {
         let mut staged = Vec::with_capacity(records.len());
         let mut at = 0;
@@ -541,6 +543,10 @@ impl<D: Dir> LocalCell<D> {
             let (mut header, framed_list) = log
                 .append_no_sync(segment, slice.iter().map(|(_, record)| record))
                 .context("appending commits' records for peer WAL")?;
+            at += run;
+            if !captured {
+                continue;
+            }
             for ((_, record), framed_record) in slice.iter().zip(framed_list) {
                 let commit_raw = record
                     .contents
@@ -580,7 +586,6 @@ impl<D: Dir> LocalCell<D> {
                 };
                 staged.push((replica, &record.contents));
             }
-            at += run;
         }
         let mut outbox = self.peer_wal_outbox();
         for (replica, contents) in staged {

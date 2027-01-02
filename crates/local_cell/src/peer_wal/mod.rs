@@ -139,7 +139,7 @@ pub struct ReplicaRecord {
     /// Open segment number this record belongs to.
     pub segment: u64,
     /// Optional 4 KiB segment log header (`wal::LOG_RECORDS`), populated on the first record of a
-    /// segment so a recovering taker can reconstruct `logs/<cell>/<seg>` from scratch.
+    /// segment: a taker checks and decrypts the segment's records by it.
     #[serde(with = "bincode_bytes")]
     pub log_header: Vec<u8>,
     /// Exact encrypted, salted, MAC-authenticated `wal::framed(&LogRecord { runs: Runs::Held(..) })`

@@ -61,6 +61,7 @@ mod handoff;
 pub(crate) mod index;
 mod opening;
 mod punch;
+pub(crate) mod takeover;
 mod write;
 
 pub use ephemeral::{EphemeralOpening, LocalCheckpoint, Parent};
@@ -346,6 +347,10 @@ pub struct LocalCell<D: Dir> {
     /// local `fdatasync` and stages [`crate::peer_wal::ReplicaRecord`]s into `peer_wal_outbox`
     /// for replication to the active backup peer.
     peer_wal_capture: std::sync::atomic::AtomicBool,
+    /// The cell is taking the commits that a lost writer's backup peer holds ([`takeover`]): nobody
+    /// has it yet, and the peer keeps them until the bucket has them, so a flush waits for no disk;
+    /// closed meanwhile, the cell leaves nothing of them.
+    taking_over: std::sync::atomic::AtomicBool,
     /// Pending [`crate::peer_wal::ReplicaRecord`]s captured during `flush` and awaiting shipment
     /// to the active backup peer (pruned as S3 acknowledges commits).
     peer_wal_outbox: std::sync::Mutex<crate::peer_wal::Outbox>,
@@ -1106,6 +1111,7 @@ impl<D: Dir> LocalCell<D> {
             local_punch: std::sync::Mutex::new(local_punch),
             incarnation: node_local::Incarnation::now(),
             peer_wal_capture: std::sync::atomic::AtomicBool::new(false),
+            taking_over: std::sync::atomic::AtomicBool::new(false),
             peer_wal_outbox: std::sync::Mutex::default(),
             ordered: event_listener::Event::new(),
         }
@@ -1546,6 +1552,10 @@ impl<D: Dir> LocalCell<D> {
     /// them from being made local, a flush that failed or panicked, or a cell that failed before.
     /// Its host remembers none of a cell whose directory is gone, removed under it, or in memory.
     async fn lose_commits(&self, last: LastFlush) -> Option<crate::LostCommits> {
+        if self.is_taking_over() {
+            // The backup peer has them all, and nobody had them from here.
+            return None;
+        }
         let (committed, local) = {
             let durability = self.durability.with(Mutex::lock);
             (durability.ordered(), durability.local())
@@ -1729,7 +1739,13 @@ impl<D: Dir> LocalCell<D> {
                     true => Vec::new(),
                 }
             };
-            host_fs::blocking_async(|| self.remove_raw(raw)).await;
+            host_fs::blocking_async(|| {
+                self.remove_raw(raw);
+                if self.is_taking_over() {
+                    self.remove_all();
+                }
+            })
+            .await;
             // cladefs: clear open reserve while still holding the directory claim so a closed
             // LocalCell kept alive by a reader never wipes a reopened store's reserve on drop
             // (board 5442).

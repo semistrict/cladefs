@@ -1,15 +1,15 @@
-# A taker counts a commit its predecessor's peer has only the first records of as recovered, as it
-# did: recovery drops it, and the taker's close waits for its upload for good.
+# A taker has the bucket take one commit more than the cell has, as it did when it counted one that
+# its predecessor's peer has only the first records of: its close waits for that upload for good.
 # Kind: hang
 # Killer: bucket::peer_wal::a_commit_the_peer_has_a_part_of_is_dropped_and_not_waited_for
---- a/crates/local_cell/src/peer_wal/recovery.rs
-+++ b/crates/local_cell/src/peer_wal/recovery.rs
-@@ -393,7 +393,7 @@
-             let part = contents.continued.as_ref().map(|part| &part.commit);
-             let commits = || contents.commits.iter().chain(part).copied().map(epoch_of);
-             self.first = self.first.or(commits().next());
--            self.last = contents.commits.last().copied().or(self.last);
-+            self.last = contents.commits.iter().chain(part).copied().last().or(self.last);
-             through = commits().last().unwrap_or(0).max(through);
-         }
-         let named = records.iter().flat_map(|record| &record.contents.own).copied();
+--- a/crates/local_cell/src/upload.rs
++++ b/crates/local_cell/src/upload.rs
+@@ -3194,7 +3194,7 @@
+                     // acknowledges all recovered commits, then CAS clear and drop `peer`.
+                     replicator.start_recovery_cleanup(
+                         peer,
+-                        local_epoch,
++                        local_epoch + 1,
+                         matches!(self.options.still, head::Still::Peer { .. }),
+                     );
+                 } else {

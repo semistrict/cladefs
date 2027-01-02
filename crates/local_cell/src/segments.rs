@@ -26,7 +26,7 @@ use crate::wal::{LogHeader, log_header_as, new_salt};
 use anyhow::{Context as _, Error, anyhow, bail, ensure};
 use bucket_cell::keys::Ring;
 use extent_device::ExtentId;
-use extent_frame::segment::{Chain, Contents, Continued, Footer, NewVersion, epoch_of};
+use extent_frame::segment::{Chain, Contents, Continued, Footer, NewVersion, epoch_of, tag};
 use extent_frame::{Keys as _, PART};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
@@ -368,6 +368,9 @@ pub(crate) struct Segments<F> {
     /// and its floor of the cell's next sequence number. Without one, the footers are of epoch 0,
     /// numbered on from the segment open as the cell was opened, one for each segment closed.
     chain: Chain,
+    /// The epoch of the writer that made the commits recorded, which their tags name: the chain's,
+    /// but while the commits of a writer lost are made again here ([`Segments::commits_of`]).
+    made_by: u64,
     /// The closed segments' framed files kept open.
     files: Files<SegmentId, F>,
     /// Whether the open segment was written since the last commit, which syncs it.
@@ -532,6 +535,7 @@ impl<F: File> Segments<F> {
             cutting: Vec::new(),
             window: Window::starting(cell, epoch + 1),
             chain,
+            made_by: chain.epoch(),
             files: Files::new(open_files),
             written: false,
             closed_unsynced: Vec::new(),
@@ -1031,7 +1035,7 @@ impl<F: File> Segments<F> {
         extents: &Extents,
         next_sequence: u64,
     ) -> Result<Vec<(SegmentId, Contents)>, Error> {
-        let commit = self.chain.tag(epoch);
+        let commit = tag(self.made_by, epoch);
         let (mut contents, mut runs) = commit_contents((self.open, &self.full), changes, extents)?;
         let mut records = Vec::with_capacity(self.full.len() + 1);
         for &number in &self.full {
@@ -1060,6 +1064,13 @@ impl<F: File> Segments<F> {
         Ok(records)
     }
 
+    /// The commits recorded from now on are those the writer of epoch `writer` made, and their tags
+    /// say so; without one, the chain's writer's. A commit made again keeps its tag, by which a
+    /// host holding it otherwise, or the bucket, knows it for the one it has.
+    pub fn commits_of(&mut self, writer: Option<u64>) {
+        self.made_by = writer.unwrap_or(self.chain.epoch());
+    }
+
     /// cladefs: records commit `epoch`, a relocation's, which moved `changes`, `moved` bytes of
     /// extents into the open segment, and changed nothing else ([`Segments::record`], doc-27):
     /// none filled since the last commit, its runs all in the open segment. What the guest wrote
@@ -1074,7 +1085,7 @@ impl<F: File> Segments<F> {
         moved: u64,
     ) -> Result<Vec<(SegmentId, Contents)>, Error> {
         ensure!(self.full.is_empty(), "a relocation's commit after a segment filled");
-        let commit = self.chain.tag(epoch);
+        let commit = tag(self.made_by, epoch);
         let (mut contents, runs) = commit_contents((self.open, &self.full), changes, extents)?;
         ensure!(runs.is_empty(), "a relocation's commit going on with a segment filled");
         contents.commits = vec![commit];
@@ -1097,7 +1108,7 @@ impl<F: File> Segments<F> {
         next_sequence: u64,
     ) -> Result<Vec<(SegmentId, Contents)>, Error> {
         ensure!(self.full.is_empty(), "a version's commit after a segment filled");
-        let commit = self.chain.tag(epoch);
+        let commit = tag(self.made_by, epoch);
         let (mut contents, runs) = commit_contents((self.open, &self.full), &[], extents)?;
         ensure!(runs.is_empty(), "a version's commit going on with a segment filled");
         contents.commits = vec![commit];
@@ -1150,7 +1161,7 @@ impl<F: File> Segments<F> {
         // which writes it too, up to 0.8 s under pgbench (GCE r737); and waiting for the framing
         // instead waited for a whole segment's writing, up to 0.55 s (r955, TASK-221).
         let written = std::mem::take(&mut self.written);
-        let last = Some(epoch);
+        let last = window.last.or_else(|| Some(tag(self.made_by, epoch)));
         let unframed = self.seal_off(number, (window, last), epoch, next_sequence, written);
         self.tracked.insert(next, Segment::new_in(phase, self.ephemeral, salt, encryption));
         self.unsynced_entries.insert(next);
@@ -1235,7 +1246,7 @@ impl<F: File> Segments<F> {
         next_sequence: u64,
         written: bool,
     ) -> Unframed<F> {
-        let commits = last.map(|last| vec![self.chain.tag(last)]).unwrap_or_default();
+        let commits = last.map(|last| vec![last]).unwrap_or_default();
         let footer = self.chain.close(window.contents(commits, next_sequence));
         let segment = self.tracked.get_mut(&number).unwrap();
         let (raw, encryption) = match &segment.phase {
@@ -2476,7 +2487,7 @@ type Run = (ExtentId, u64, u64);
 struct Window {
     /// Its first commit's epoch.
     first: u64,
-    /// cladefs: its last commit's, if it has one: the commit its footer names (TASK-92.41).
+    /// cladefs: its last commit's tag, if it has one: the commit its footer names (TASK-92.41).
     last: Option<u64>,
     /// The cell whose extents are stored on their own.
     cell: u64,
@@ -2552,7 +2563,7 @@ impl Window {
         }
         self.versions.extend_from_slice(&commit.versions);
         if let Some(&last) = commit.commits.last() {
-            self.last = Some(epoch_of(last));
+            self.last = Some(last);
         }
         if let Some(continued) = &commit.continued {
             ensure!(self.continued.is_none(), "a segment goes on with two commits");

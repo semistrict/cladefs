@@ -67,14 +67,17 @@
 //! the commits its footer names are local, so that one closed by a commit not local has it
 //! still, holding what the local commits wrote, whatever its framed file holds (TASK-79.33). So
 //! a crash at any point leaves each cell as of a prefix of its commits, one at least as late as
-//! the last made local.
+//! the last made local. A cell taken from a writer lost, whose backup peer has commits that the
+//! bucket doesn't, is opened with no log: those commits are made again in it, in memory, before
+//! anybody has it ([`peer_wal`]).
 //!
 //! **Footers.** A closed segment's footer is the one segments in object storage have
 //! (`extent_frame::segment`), so that a closed segment is the object its cell keeps there, byte for
 //! byte (doc-7, decision 1). Given a writer's chain by an uploader ([`Recovering::open`]), the
 //! cell's footers are the writer's (`extent_frame::segment::Chain`): numbered on from where the
-//! chain is, each following the one before, their commits tagged with the writer's epoch, their
-//! extents of their own at the writer's keys; and it keeps each closed segment for the uploader
+//! chain is, each following the one before, their commits tagged with the writer's epoch, but for
+//! those of a writer lost that it makes again, which keep theirs, their extents of their own at the
+//! writer's keys; and it keeps each closed segment for the uploader
 //! until it is acknowledged in the bucket ([`LocalCell::closed`], [`LocalCell::acknowledged`]). The
 //! uploader may have it close its open segment between commits ([`LocalCell::close_now`]): cladefs:
 //! framed holding none of the cell's locks, as a commit's closing is, which the cell's closing and

@@ -3116,42 +3116,36 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let cold_acked = state.last_commit.map_or(0, epoch_of);
 
         // Rule `fence_before_read` (`spec_models::peer_wal`): if `<C>head.wal_peer` names a
-        // predecessor backup peer preserved across `head::take`, fence it at `writer.epoch()` and
-        // make the cell's log of what it holds, so that `recovering.open` replays it and it is
+        // predecessor backup peer preserved across `head::take`, fence it at `writer.epoch()`, open
+        // the cell as the bucket has it, and make the commits the peer holds again in it, which are
         // uploaded before `<C>head.wal_peer` is cleared (`upload_before_clear`).
         //
         // Rule `skip_peer_only_if_whole`: a peer that has nothing the log here and the bucket lack
         // is not asked, and so may be lost.
-        let mut recovered_peer_commit: u64 = 0;
-        if let Some(peer) = &head_wal_peer
-            && !whole
-        {
-            let client = self.options.peer_wal.as_ref().ok_or(Failure::WalUnavailable)?;
-            let takeover = crate::peer_wal::Takeover {
-                client: &**client,
-                cell: writer.cell(),
-                epoch: writer.epoch(),
-                peer,
-                keys: &keys,
-                in_bucket: state.last_commit,
-            };
-            (recovering, recovered_peer_commit) = takeover.recover(recovering).await?;
-        } else if self.options.force_drop_wal {
-            // Explicit force-drop: discard any stale local WAL files so force-dropped commits
-            // never resurrect on reopen.
-            recovering =
-                host_fs::blocking_async(move || -> Result<Recovering<D>, anyhow::Error> {
-                    recovering.drop_wal()?;
-                    Ok(recovering)
-                })
-                .await?;
-        }
-
         let layer = writer.layer();
         let taken = Some(TakenCell::of(head_now, &state, writer.chain()));
         let opening = Opening { state, layer, taken, cache, keys: keys.clone(), held: parts };
-        let open_cell =
-            Arc::new(host_fs::blocking_async(|| recovering.open(options, opening)).await?);
+        let open_cell = match &head_wal_peer {
+            Some(peer) if !whole => {
+                let client = self.options.peer_wal.as_ref().ok_or(Failure::WalUnavailable)?;
+                let (cell, epoch) = (writer.cell(), writer.epoch());
+                let takeover =
+                    crate::peer_wal::Takeover { client: &**client, cell, epoch, peer, keys: &keys };
+                takeover.open(recovering, options, opening).await?
+            }
+            _ => {
+                host_fs::blocking_async(|| {
+                    if self.options.force_drop_wal {
+                        // Explicit force-drop: discard any stale local WAL files so force-dropped
+                        // commits never resurrect on reopen.
+                        recovering.drop_wal()?;
+                    }
+                    recovering.open(options, opening)
+                })
+                .await?
+            }
+        };
+        let open_cell = Arc::new(open_cell);
         let local_epoch = open_cell
             .last_commit()
             .map_err(|err| Failure::Local(Arc::new(err.context("reading local commit"))))?;
@@ -3189,13 +3183,12 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             // OnceLock: initialized once when the cell opens.
             let _ = self.peer_wal_replicator.set(replicator.clone());
             if let Some(peer) = head_wal_peer {
-                let target_recovered = recovered_peer_commit.max(local_epoch);
-                if target_recovered > cold_acked {
+                if local_epoch > cold_acked {
                     // Rule `upload_before_clear`: keep `<C>head.wal_peer = Some(peer)` until S3
                     // acknowledges all recovered commits, then CAS clear and drop `peer`.
                     replicator.start_recovery_cleanup(
                         peer,
-                        target_recovered,
+                        local_epoch,
                         matches!(self.options.still, head::Still::Peer { .. }),
                     );
                 } else {

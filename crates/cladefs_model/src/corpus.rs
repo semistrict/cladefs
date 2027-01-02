@@ -695,7 +695,7 @@ fn model_bookkeeping_seeds() -> Vec<Vec<u8>> {
     // ci-d20afa1e (`madsim_distributed_swarm`): host 1 writes 5 Peer WAL commits in epoch 2,
     // host 2 takes with `force_drop_wal` and commits 1 extent backed up on host 1 in epoch 3,
     // then host 1 takes the cell back while still holding its stale epoch-2 local WAL at seq 5.
-    // `Takeover::recover` must drop the stale epoch-2 WAL and restore epoch 3 from host 1's peer
+    // `Takeover::open` must drop the stale epoch-2 WAL and take epoch 3's commit from host 1's peer
     // replica rather than keeping epoch 2 because `5 >= 1`.
     let mut stale_local_cfg = buggified;
     stale_local_cfg.buggify = false;

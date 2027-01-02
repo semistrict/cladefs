@@ -252,7 +252,7 @@ impl<D: Dir> LocalCell<D> {
     }
 
     /// Commits, as [`LocalCell::commit_ordered`] does, holding `committing`.
-    async fn commit_locked(
+    pub(super) async fn commit_locked(
         &self,
         committing: &AsyncMutexGuard<'_, ()>,
         root: Option<&[u8]>,
