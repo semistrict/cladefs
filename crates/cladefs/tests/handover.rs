@@ -19,15 +19,22 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-/// A daemon serving in `dir`, and its socket: its cells in a file bucket there.
+/// The control socket of the [`daemon`] serving in `dir`.
+fn control_socket(dir: &Path) -> PathBuf {
+    dir.join("control.sock")
+}
+
+/// A daemon serving in `dir`, and its VM socket: its cells in a file bucket there.
 fn daemon(dir: &Path) -> (SpawnedDaemon, PathBuf) {
     let socket = dir.join("cladefsd.sock");
     let bucket = format!("file://{}/", dir.canonicalize().unwrap().join("bucket").display());
-    let cfg = common::test_daemon_config(&socket, dir, &bucket, 1);
+    let mut cfg = common::test_daemon_config(&socket, dir, &bucket, 1);
+    let control = control_socket(dir);
+    cfg.daemon.control_socket = Some(control.clone());
     let config_path = common::write_config(&dir.join("cladefs.toml"), &cfg);
     let mut command = Command::new(env!("CARGO_BIN_EXE_cladefsd"));
     command.args(["--config", config_path.to_str().unwrap()]);
-    let daemon = SpawnedDaemon::serving(&mut command, &[&socket]);
+    let daemon = SpawnedDaemon::serving(&mut command, &[&socket, &control]);
     (daemon, socket)
 }
 
@@ -113,8 +120,7 @@ fn cells_are_told_when_their_daemon_goes() {
 fn a_vm_with_an_ephemeral_cell_is_not_suspended() {
     let dir = common::daemon::isolated_test_dir();
     let (_daemon, socket) = daemon(dir.path());
-    let control = cladefs::testing::Control::connect(cladefs::testing::control_path(&socket));
-    let control = control.unwrap();
+    let control = cladefs::testing::Control::connect(control_socket(dir.path())).unwrap();
     let persistent = CellClient::connect_new(&socket, 0, 1 << 28).unwrap();
     let disk = common::cell_of(&persistent);
     let versions = || {
