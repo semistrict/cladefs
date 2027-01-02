@@ -310,13 +310,16 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             tokio::join!(cells_uploaded(daemon, false), peers_stopped(daemon));
             // What the last calls of peers left, and the last replica drained here: nothing begins
             // any more.
-            let uploaded = cells_uploaded(daemon, true).await;
+            cells_uploaded(daemon, true).await;
+            crate::cells::close_all(daemon).await;
+            let mut uploaders = cladefs_core::bucket::uploaders_on(&daemon.host);
+            let stopped = uploaders.wait_for(|left| *left == 0).await.is_ok();
             // Stop the published control API listener and wait for its socket + flock to release
             // once all control RPCs and uploaders have drained (board 16769).
             daemon.drain_phase.advance(Phase::StoppingControl);
             daemon.control_listener_work.done().await;
             daemon.versions.clear_block_readers();
-            uploaded
+            stopped
         })
         .await
     };
@@ -379,22 +382,16 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
     }
 }
 
-/// Returns once nobody has a cell of `daemon`'s, and each with commits that the bucket may lack, in
-/// memory or as a hand-over closed or brought it, has been uploaded, and closed: whether it could
-/// tell. A peer's call still running may bring another after, unless it is the `last` pass, which
-/// closes what is left in memory too.
-async fn cells_uploaded(daemon: &Arc<Daemon>, last: bool) -> bool {
+/// Returns once nobody has a cell of `daemon`'s, and each with commits that the bucket may lack has
+/// been uploaded, and closed: but for those offered to another host, which a peer's call still running
+/// may take, unless it is the `last` pass, which has them offered no more first.
+async fn cells_uploaded(daemon: &Arc<Daemon>, last: bool) {
     daemon.connections_work.done().await;
     daemon.embedded_work.done().await;
     daemon.calls_work.done().await;
     daemon.cleanup_work.done().await;
     crate::copies::settle_all(daemon, last).await;
     daemon.closing_work.done().await;
-    if last {
-        crate::cells::close_all(daemon).await;
-    }
-    let mut uploaders = cladefs_core::bucket::uploaders_on(&daemon.host);
-    uploaders.wait_for(|left| *left == 0).await.is_ok()
 }
 
 /// Returns once `daemon` holds no Peer WAL replica, and has stopped its peer service, after that,
