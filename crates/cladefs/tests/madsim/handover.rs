@@ -15,7 +15,8 @@ use bucket_cell::{
 use cladefs::cladefsd::{
     control::proto::{
         AbortCellHandoverRequest, AllowCellPreCopyRequest, CellHandover, CellKind, FsyncLevel,
-        PreCopyCellHandoverRequest, StartCellHandoverRequest,
+        PreCopyCellHandoverRequest, ReceiveCellHandoverRequest, StartCellHandoverRequest,
+        StartCellHandoverResponse,
     },
     migration::TargetFault,
 };
@@ -42,8 +43,9 @@ async fn assert_not_there(host: &madsim::runtime::NodeHandle, id: CellId, when: 
 
 /// A cell is taken while a manager still moves it: by another host, its source taken for lost, or
 /// by the source itself, opened again. Nothing the manager asks for then, of either host, grants or
-/// makes a copy of the cell, starts its hand-over or touches the taker's head, and an abort says
-/// whether the cell left the plan's placement.
+/// makes a copy of the cell, moves it or touches the taker's head, and an abort says whether the cell
+/// left the plan's placement. A source that had nothing to ask the bucket since offers what it has in
+/// memory, as it knows of no taker: no target gets the cell by that.
 #[madsim::test]
 async fn a_move_of_a_cell_taken_meanwhile_leaves_it_to_its_taker() {
     let (bucket, gate) = world();
@@ -93,7 +95,20 @@ async fn a_move_of_a_cell_taken_meanwhile_leaves_it_to_its_taker() {
             let copy = connect(2).await.pre_copy_cell_handover(pre_copy(&plan)).await;
             refused("a live copy", copy.unwrap_err());
             let start = StartCellHandoverRequest { plan: Some(plan.clone()) };
-            refused("a start", connect(1).await.start_cell_handover(start).await.unwrap_err());
+            match connect(1).await.start_cell_handover(start).await {
+                Err(err) => refused("a start", err),
+                Ok(offered) => {
+                    let StartCellHandoverResponse { digests, offers } = offered.into_inner();
+                    let receiving = ReceiveCellHandoverRequest {
+                        plan: Some(plan.clone()),
+                        peer: peer(1).to_string(),
+                        digests,
+                        offers,
+                    };
+                    let received = connect(2).await.receive_cell_handover(receiving).await;
+                    refused("a move", received.unwrap_err());
+                }
+            }
             let grant = AllowCellPreCopyRequest { plan: Some(plan.clone()) };
             refused("a grant", connect(1).await.allow_cell_pre_copy(grant).await.unwrap_err());
             for host in [1, 2] {

@@ -367,9 +367,9 @@ async fn sqlite_version_survives_drop_overwrite_gc_and_reclaims_on_close() {
         })
         .await
         .unwrap();
-    // Flush a deterministic checkpoint past `v1` while host 2's reader still pins it, so `v1`'s
-    // segment is superseded for the live cell (surviving GC pass 1 via the reader's ref, then
-    // reclaimed on pass 2 once the reader closes).
+    // The cell's checkpoint past `v1`, its last before it leaves host 1's memory, comes while host
+    // 2's reader still pins `v1`, so `v1`'s segment is superseded for the live cell (surviving GC
+    // pass 1 via the reader's ref, then reclaimed on pass 2 once the reader closes).
     mgr.spawn(async move {
         connect(1)
             .await
@@ -382,6 +382,21 @@ async fn sqlite_version_survives_drop_overwrite_gc_and_reclaims_on_close() {
     })
     .await
     .unwrap();
+    let uploaded = segments_of(&bucket, cell).await;
+    let newest = uploaded.iter().filter_map(|key| match bucket_cell::layout::kind(key) {
+        bucket_cell::layout::Kind::Segment { segment, .. } => Some(segment),
+        _ => None,
+    });
+    let newest = newest.max().unwrap();
+    let bound = Bound::new(Duration::from_secs(60));
+    loop {
+        let head = bucket_cell::head::get(&*bucket, cell).await.unwrap().unwrap();
+        if head.checkpoint.is_some_and(|(segment, _)| segment >= newest) {
+            break;
+        }
+        assert!(!bound.passed(), "no checkpoint past segment {newest}, {bound}: {head:?}");
+        madsim::time::sleep(Duration::from_millis(20)).await;
+    }
 
     let mut gc = Collector::new();
     gc.collect(&*bucket, 1).await.unwrap();
