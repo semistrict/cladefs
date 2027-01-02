@@ -223,6 +223,19 @@ TOML
         exit 1
     fi
     WIPED=0
+    # A test that kills a pod for good names the daemon it kills. A request another daemon's end
+    # finds is dropped, so that it never wipes the disk of one it wasn't for.
+    WIPE_PID=$(cat /tmp/pod-wipe-on-crash 2>/dev/null || true)
+    rm -f /tmp/pod-wipe-on-crash
+    if [ "$WIPE_PID" = "$CLADEFSD_PID" ] && [ "$RC" -eq 137 ]; then
+        rm -rf /data/cells /data/ephemeral /data/jbod0 /data/jbod1
+        mkdir -p /data/cells /data/ephemeral /data/jbod0 /data/jbod1
+        WIPED=1
+        printf '%s %s\n' "$RC" "$WIPED" > "/tmp/cladefsd-exit.${CLADEFSD_PID}.tmp"
+        mv "/tmp/cladefsd-exit.${CLADEFSD_PID}.tmp" "/tmp/cladefsd-exit.${CLADEFSD_PID}"
+        sleep 0.05
+        continue
+    fi
     if [ -f /tmp/intentional-kill ]; then
         rm -f /tmp/intentional-kill
         printf '%s %s\n' "$RC" "$WIPED" > "/tmp/cladefsd-exit.${CLADEFSD_PID}.tmp"
