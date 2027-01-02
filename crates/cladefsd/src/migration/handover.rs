@@ -429,9 +429,10 @@ async fn offer(
     }
     let head = current.head;
     // Clear any lingering `STAGED` marker before offering this directory (e.g. if `copies::settle`
-    // returned `path` while `ReceiveCellHandover` still held it before failing to unmark `STAGED`):
-    // `head` already names `path` on this host, so `STAGED` is obsolete and must never coexist
-    // with `OFFERED` or survive into `CopyState::Cell`/`CopyState::Left`.
+    // returned `path` after hitting `EBUSY` on a concurrent background sweep that then failed a
+    // head read and released `path` with `STAGED` intact): `head` already names `path` on this
+    // host, so `STAGED` is obsolete and must never coexist with `OFFERED` or survive into
+    // `CopyState::Cell`/`CopyState::Left`.
     let pool = pool(d)?;
     if pool.state(p.cell, path) == Some(CopyState::Staged) {
         copies::unmark(d, pool, p.cell, path, STAGED).await.map_err(errno)?;
@@ -1292,8 +1293,9 @@ pub async fn stalled_pre_copy(
 }
 
 /// Test hook to exercise [`offer`] directly on a directory that still carries `STAGED` (as when
-/// `copies::settle` returned `Ok(Some(path))` after hitting `EBUSY` on a concurrent receiver).
-#[cfg(test)]
+/// `copies::settle` returned `Ok(Some(path))` after hitting `EBUSY` on a concurrent background
+/// sweep that released the directory without unmarking `STAGED`).
+#[cfg(all(test, target_os = "linux", not(madsim)))]
 pub(crate) async fn offer_path(
     d: &Arc<Daemon>,
     req: &CellHandover,

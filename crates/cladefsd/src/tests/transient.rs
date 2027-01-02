@@ -2571,11 +2571,11 @@ fn sweep_rejects_offered_marker_without_swaps() {
 
 /// Regression test for `ci-f6af6b4c` (`20270101203545`, `20270101204654`):
 /// offering a directory that still carries `STAGED` (e.g. after `copies::settle` returned `path`
-/// on `EBUSY` while `ReceiveCellHandover` still held it before failing to unmark `STAGED`), or
-/// unmarking/reclaiming/sweeping a directory carrying both `OFFERED` and `STAGED`, must never
-/// leave `STAGED` on disk once the directory transitions to `CopyState::Offered`, `Cell`, or
-/// `Left`. Leaving `STAGED` behind under `CopyState::Cell` hid the copy from `pool.unsettled()`
-/// and caused `Opening` (`unattended` uploads and opens) to loop on `EBUSY`.
+/// on `EBUSY` while a background sweep held it without `target::taking` and then failed a head
+/// read), or unmarking/reclaiming/sweeping a directory carrying both `OFFERED` and `STAGED`, must
+/// never leave `STAGED` on disk once the directory transitions to `CopyState::Offered`, `Cell`,
+/// or `Left`. Leaving `STAGED` behind under `CopyState::Cell` hid the copy from
+/// `pool.unsettled()` and caused `Opening` (`unattended` uploads and opens) to loop on `EBUSY`.
 #[test]
 fn handover_offer_and_sweep_clear_lingering_staged_marker() {
     use crate::control::proto::{
@@ -2647,16 +2647,36 @@ fn handover_offer_and_sweep_clear_lingering_staged_marker() {
     assert_eq!(pool.state(cell, &path), Some(CopyState::Cell));
 
     // 2. Defense in depth: if both `OFFERED` and `STAGED` coexist on disk, `copies::reclaim`
-    //    (`unmark(OFFERED)`) must remove both so the cell does not fail opens/syncs with `EBUSY`.
+    //    (`unmark(OFFERED)`) must remove `STAGED` *before* `OFFERED` so a failure unlinking
+    //    `STAGED` leaves `OFFERED` intact for retry, and retrying once the fault clears removes
+    //    both so the cell does not fail opens/syncs with `EBUSY`.
     let head = head_now();
     let offered =
         HandOver { plan: [0x44; 32], swaps: Some(head.swaps), target: 0, digest: [0x55; 32] };
     pool.set(cell, &path, CopyState::Offered);
-    stale_staged.write_on(daemon.host.local(), &path, STAGED).unwrap();
+    // Block `unlink(STAGED)` by placing a directory at `STAGED` (returns `EISDIR` -> `Errno::EIO`).
+    host_fs::create_dir(path.join(STAGED)).unwrap();
     offered.write_on(daemon.host.local(), &path, OFFERED).unwrap();
+    let failed_reclaim = daemon.block_on(crate::copies::reclaim(daemon, &path));
+    assert_eq!(
+        failed_reclaim,
+        Err(Errno::EIO),
+        "reclaim must fail with EIO when removing STAGED fails"
+    );
+    assert!(
+        path.join(OFFERED).exists(),
+        "OFFERED must remain on disk if removing STAGED fails first"
+    );
+    assert_eq!(pool.state(cell, &path), Some(CopyState::Offered));
+
+    // Clear the fault (replace the directory with a normal `STAGED` file) and retry: note the
+    // first `reclaim` already withdrew `<C>head.swaps` (`head.swaps > offered.swaps`), so the
+    // retry re-reads `OFFERED` and removes both markers cleanly.
+    host_fs::remove_dir(path.join(STAGED)).unwrap();
+    stale_staged.write_on(daemon.host.local(), &path, STAGED).unwrap();
     daemon
         .block_on(crate::copies::reclaim(daemon, &path))
-        .expect("reclaim with coexisting OFFERED + STAGED must succeed");
+        .expect("reclaim with coexisting OFFERED + STAGED must succeed on retry");
     assert!(!path.join(OFFERED).exists(), "reclaim must remove OFFERED");
     assert!(!path.join(STAGED).exists(), "reclaim must also remove lingering STAGED");
     assert_eq!(pool.state(cell, &path), Some(CopyState::Cell));

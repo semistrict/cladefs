@@ -19,7 +19,7 @@ use crate::storage::daemon_bucket_on;
 use bucket_cell::head::handover::{Offer, Withdrawn, withdraw};
 use bucket_cell::layout::Head;
 use bucket_cell::object_bucket::ObjectBucket;
-use cladefs_core::cell_dir::{HandOver, OFFERED, STAGED, unmark_on};
+use cladefs_core::cell_dir::{HandOver, OFFERED, STAGED, unmark_many_on, unmark_on};
 use cladefs_core::{CellId, Errno, copies};
 use futures::StreamExt as _;
 use std::path::Path;
@@ -133,9 +133,10 @@ pub(crate) async fn unmark(
     let (local, dir) = (Arc::clone(d.host.local()), path.to_owned());
     blocking(move || {
         if marker == OFFERED {
-            unmark_on(&local, &dir, STAGED)?;
+            unmark_many_on(&local, &dir, &[STAGED, OFFERED])
+        } else {
+            unmark_on(&local, &dir, marker)
         }
-        unmark_on(&local, &dir, marker)
     })
     .await?;
     pool.set(cell, path, CopyState::Cell);
