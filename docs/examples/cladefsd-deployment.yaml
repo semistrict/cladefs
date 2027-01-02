@@ -4,7 +4,8 @@
 
 # cladefs hosts as pods of a Kubernetes Deployment: a reference manifest (docs/operating.md,
 # "Production: a host is a pod"). A pod is a whole host: sandbox-host, which runs the VM processes,
-# cladefsd, and the disk they share. It is replaced, never repaired, and its disk goes with it. The
+# cladefsd, and the disk they share. It is replaced, never repaired, and nothing it had of its VMs
+# is found on the disk afterwards: only the part cache is used again, by the node's next host. The
 # images, sizes and names are this example's.
 #
 # Needs Kubernetes 1.29 or later, for sidecar containers (stable since 1.33). To fill in: the images,
@@ -35,11 +36,11 @@ data:
     [disk]
     ephemeral_journal = "/var/lib/cladefsd/ephemeral"
 
-    # On the `data` volume, the cap well under its sizeLimit.
+    # On the `data` volume. Without a cap, the disk's own size and the headroom bound it: the drive
+    # is this host's alone.
     [[disks]]
     id = "data"
     path = "/var/lib/cladefsd/disk"
-    cap = "800GiB"
 
     [peers]
     # The `config` container writes the pod's IP here. No `peers`: SetScopedPeers names them. This
@@ -148,8 +149,10 @@ spec:
         # The sockets. They outlive a crash of cladefsd's container, which clears its own away.
         - name: run
           emptyDir: {medium: Memory}
-        # On the node's NVMe: cells/, peer-wal/, part-cache/ and the ephemeral journal. It outlives a
-        # crash of cladefsd's container, not the pod. Set [[disks]].cap well under sizeLimit: a pod
-        # past its limit is evicted, VMs and all.
+        # The node's NVMe, a drive or partition that only this Deployment uses, mounted there by the
+        # node's own setup. The pod's cladefsd deletes what the last one on the node left but the part
+        # cache, and refuses to start while that one still has the disk.
+        # An `emptyDir` works too, and then each host starts with an empty part cache. Give it a
+        # sizeLimit, and set [[disks]].cap well under that: a pod past its limit is evicted, VMs and all.
         - name: data
-          emptyDir: {sizeLimit: 1Ti}
+          hostPath: {path: /mnt/cladefsd, type: Directory}

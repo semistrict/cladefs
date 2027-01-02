@@ -17,6 +17,7 @@ In production it is a pod of a Kubernetes Deployment, replaced and never repaire
 _Avoid_: hypervisor; node (the machine a pod runs on); "host" for a test host (say **test host**)
 
 **Fixed host**: A host that is a machine of its own and keeps its disk from one extent daemon to the next, as a test host, a build worker or a developer's Mac does.
+Each daemon there is a new host all the same: of what the last one left it uses the part cache alone.
 
 **VM manager**: The program on a host that starts its VM processes and calls its extent daemon's control API: `sandbox-host` in production.
 It ends with its host.
@@ -61,7 +62,7 @@ _Avoid_: seal for encryption (say **encrypted**), close, freeze
 
 **Barrier**: A request ordering every request completed before it ahead of every one submitted after; `COMMIT` is the usual one.
 
-**Commit**: A barrier that also records the cell's new root; the unit an open cell recovers to.
+**Commit**: A barrier that also records the cell's new root; the unit a cell is opened at.
 _Avoid_: flush, sync (a sync waits for a commit's level)
 
 **Root**: The one mutable record of a cell: where its metadata starts.
@@ -254,11 +255,21 @@ A cell has a root, a capacity and a bucket-assigned ID.
 Its kind is a disk (`Kind::Disk`), a database (`Kind::Sqlite`) or a VM memory image (`Kind::Memory`).
 _Avoid_: volume, disk, store
 
-**Cell directory**: The directory holding a cell's description, checkpoint, segments and logs on a managed disk (`<disk>/cells/<TENANT>/<CELL>.<COPY>`), of one **copy** of the cell.
+**Boot directory**: What one run of the extent daemon keeps on a managed disk, its cells' files and its Peer WAL replicas, under its boot ID (`<disk>/boot-<BOOT ID>/`).
+The next daemon deletes it and never reads it; only the part cache beside it goes from one daemon to the next.
+_Avoid_: store, store directory
+
+**Cell directory**: The directory holding a cell's segments on a managed disk (`<boot directory>/cells/<TENANT>/<CELL>.<COPY>`), of one **copy** of the cell.
+It is room for data that the daemon's memory points to: which of its bytes are the cell's, and where they belong, is in that memory alone (the cell's **index**), so nothing ever works out a cell from its directory.
 Control RPCs identify it by tenant and cell ID.
 _Avoid_: store, store directory
 
-**Open cell**: A cell opened from its cell directory in the extent daemon (`OpenCell`), which VMs' daemon clients read and write through; where the difference from the cell or its directory doesn't matter, just the cell.
+**Open cell**: A cell that the extent daemon has in memory (`OpenCell`), which VMs' daemon clients read and write through; where the difference from the cell or its directory doesn't matter, just the cell.
+It stays open once its VM has let go of it, and a VM that comes back attaches to it as it is.
+It closes, and its directory goes, once the bucket has all of it; an ephemeral one only as it is deleted or moves.
+
+**Index** (of an open cell): What the daemon's memory has of the cell beside its data: what the cell holds and where that is, in its directory or the bucket.
+A hand-over sends it with the cell's files.
 _Avoid_: store
 
 **Host lease**: A per-process challenger-writes liveness protocol (`hosts/<id>/{ping,pong}`, storage 15 / bucket layout 47) paired with `Record::open_host` on persistent cell heads.
@@ -316,9 +327,9 @@ _Avoid_: clone (git's alone), restore (a VM snapshot's alone)
 Dropping a version that has children keeps its data until they go.
 
 **Ephemeral cell**: A host-local cell kept on one host's disk alone, never uploaded, with no versions of its own: either forked from a parent version in a bucket (with `<child>head` recording `ephemeral_owner` and one `<parent>refs/<at>/<child>` reference) or standalone (parentless, e.g. a host-local ephemeral memory cell with no bucket reference).
-It lasts as long as its host's daemon runs, and no longer: one started again on the same disk has a new boot ID and no such cell.
-It supports host-local in-place suspend/resume, and moves to another host by hand-over.
-It is ephemeral until it is deleted.
+It belongs to one VM for as long as it lives: it moves with that VM to another host, by hand-over, and can't be stopped, suspended or opened by another VM process.
+It ends with its daemon, and otherwise only as it is deleted.
+It is ephemeral until then.
 _Avoid_: local cell (`local_cell` is the extent store's crate, Local a level), scratch, overlay, upper
 
 **Half promoted**: Of a cell whose promotion a build before 2026-12-26 began and didn't end.
@@ -326,7 +337,7 @@ To **promote** an ephemeral cell was to turn it into a persistent one under the 
 Its record says `promoting`: it is ephemeral while no state of it holds a segment, and persistent once one does.
 
 **Hand over**: Moving a cell between hosts during live migration by one conditional write of its record, for ephemeral and bucket-backed cells alike.
-The source closes the cell and makes an **offer** of it; the target **stages** a copy, whole and synced; the target's **move** writes the record, naming its own copy.
+The source stops the cell and makes an **offer** of it; the target **stages** a copy, all its files and its index; the target's **move** writes the record, naming its own copy.
 Until the move the cell is the source's, after it the target's.
 After it the source **finishes** the hand-over (`FinishCellHandover`), removing the copy it left; before it, a hand-over can be **aborted** (`AbortCellHandover`), which leaves the cell at its source.
 A hand-over is of one cell; a VM's cells move at the same time, by one each: some may move and others not, which the VM manager puts right.
@@ -337,17 +348,13 @@ The ID of one that a hand-over's target makes says which plan it was made for, b
 The cell's record names the one that is the cell; any other is what a hand-over left, for `FinishCellHandover`, the **sweep of copies** or `DropCell`.
 _Avoid_: replica (Peer WAL's), incarnation (a host's), staging directory
 
-**Offer** (of a cell): What a hand-over's source says of the cell it closed, good for one move: its copy, how many writes its record has had (`swaps`), and, if its log is **whole**, the log's last commit (`whole_through`).
-Any write of the record ends it, the move itself, an abort's and an opening's on the source among them.
-The source's directory holds it as the record `offered`, the target's as `staged`.
+**Offer** (of a cell): What a hand-over's source says of the cell it stopped, good for one move: its copy, and how many writes its record has had (`swaps`).
+Any write of the record ends it, the move itself, an abort's and an opening's on the source among them, and so does the end of the source's daemon, which has it in memory.
 _Avoid_: reservation, ticket (post-copy's), grant (pre-copy's)
 
-**Whole** (a closed cell's log): Known by its host to hold, with the bucket, every commit of the cell's answered for, so that a backup peer has nothing it lacks (`local_cell`'s `WholeLogs`).
-What closed the cell without loss knows it, and a hand-over's target from the offer; a daemon that restarted doesn't.
-
-**Unattended** (a closed cell): One whose bucket may lack commits its directory holds, with no uploader running: just moved here, found at boot, left by an uploader that failed, or closed for a hand-over (`local_cell`'s `Unuploaded`).
-The daemon opens it for its uploader alone (`cladefsd::unattended`), one closed for a hand-over only minutes later or as it drains, and a drain waits for that.
-_Avoid_: orphan (a replica whose writer is lost), unopened
+**Unattended** (an open cell): One that no VM has, which closes once the bucket has all its commits: its VM let go of it, or a hand-over brought it here and its VM is yet to open it.
+One quiesced for a hand-over uploads nothing for some minutes, which leaves it to the hand-over, or until the daemon drains.
+A drain waits for every one of them.
 
 **Sweep of copies**: A daemon's removal of the copies that no cell's record names and no offer standing may yet move to (`cladefs_core::copies`, `cladefsd::copies`).
 It removes a hand-over's leftovers at boot and from time to time, whether or not anyone finishes the hand-over; but a persistent cell's old copy stays for `FinishCellHandover` or `DropCell`.
@@ -374,7 +381,7 @@ A version reader must also check the epoch against the trusted name.
 **VM snapshot**: A VM's saved state and the record needed to restore it.
 A persistent snapshot names versions of its disk and memory cells.
 Before a cross-host restore, wait for `SyncCell` on each.
-A host-local suspend of ephemeral cells records their identities and commit numbers for in-place resume.
+One with an ephemeral cell is for that cell's move to another host alone: the VM resumes there, or goes on where it is.
 
 **Base**: A cell VMs boot forks of, such as an imported container image.
 _Avoid_: template, golden image
@@ -464,8 +471,7 @@ _Avoid_: acknowledged for a VM process's taking in window changes (say **confirm
 **Lag bound**: How far a cell's uploads may fall behind its commits before commits wait: until its disk is under pressure and its tenant past its share of it.
 No count of commits or bytes bounds it.
 
-**Checkpoint**: A cell's state as of a segment, so recovery reads from it rather than from the beginning.
-An ephemeral cell's is a **local checkpoint**, in its directory.
+**Checkpoint**: A cell's state as of a segment, in the bucket, so opening the cell reads from it rather than from the beginning.
 
 **Relocation**: A writer's commit copying live extents of its own cell's sparse segments into its open segment, acknowledged like any other commit: compaction, done by writers alone (`local_cell::relocations`).
 _Avoid_: moves, cleaning
@@ -490,16 +496,12 @@ _Avoid_: lease alone (cells' writers have no lease), gc lease
 ### Durability
 
 **Ordered**: The daemon has captured the changes in order.
-The default guest flush policy (`FSYNC_LEVEL_ORDERED`) allows a reply before local sync or upload.
+The default guest flush policy (`FSYNC_LEVEL_ORDERED`) allows a reply before the upload.
+A crash of the daemon, like the loss of its host, loses what wasn't uploaded.
 
 **Wal**: The guest flush policy (`FSYNC_LEVEL_WAL`) that waits for Peer WAL replication (`Record::wal_peer`) to one backup peer's process-scoped local NVMe (or falls back to object storage if no backup peer is reachable) without blocking on object-storage writes in the steady state.
 Survives any single-node loss; controlled backup shutdown performs zero-pause `B1 -> B2` handoff.
 _Avoid_: WAL volume (retired)
-
-**Local**: A commit synced to host storage.
-It survives a crash of the daemon, not the end of its host.
-The default FUSE disk file fsync setting.
-_Avoid_: durable, durable locally
 
 **Uploaded**: A commit acknowledged by the home bucket.
 `SyncCell` waits for the cell's commits as of the call.
@@ -507,13 +509,13 @@ Guest disk flushes, including those from `sync`, carry no upload request.
 _Avoid_: durable
 
 **Boot ID**: A random odd non-zero 64-bit number (`bucket_cell::Host::boot_id`) minted fresh in memory on every daemon startup, never persisted across restarts, and printed in base 32 everywhere (`base32_id::Short`).
-One boot ID identifies the daemon across host leases (`Record::open_host`, `hosts/<boot_id>/{ping,pong}`), Peer WAL backup stores (`WalPeer::incarnation`, `lost-wal-volumes/<boot_id>`), and ephemeral cells (`Record::ephemeral_owner`, `ephemeral/<bucket>/<boot_id>.decommissioned`), so neither Peer WAL replicas nor ephemeral cells survive a daemon crash-restart.
+One boot ID identifies the daemon across host leases (`Record::open_host`, `hosts/<boot_id>/{ping,pong}`), Peer WAL backup stores (`WalPeer::incarnation`, `lost-wal-volumes/<boot_id>`), and ephemeral cells (`Record::ephemeral_owner`, `ephemeral/<bucket>/<boot_id>.decommissioned`), and it names the daemon's **boot directory**, so nothing that a daemon had of its cells outlives it, Peer WAL replicas and ephemeral cells included.
 Erlang's node creation; BookKeeper's cookie.
 _Avoid_: cookie (Erlang's is a shared secret for authentication), generation, lease ID, separate incarnation IDs
 
-**Crash bound**: The suffix of changes recovery can lose.
-Ordered alone gives no fixed time guarantee if flushing stalls or fails.
-Where the host is lost and not just its daemon, it reaches back to the last upload, or for Wal to the last commit its backup peer has.
+**Crash bound**: The suffix of changes that the end of a daemon or its host can lose.
+It reaches back to the last upload, or for Wal to the last commit its backup peer has.
+Ordered alone gives no fixed time guarantee, as uploads can fall behind.
 
 **Lost commits** (`local_cell::LostCommits`): Commits a cell answered for and closed without, its host still up, as its disk refused them for good or a deletion had no use for them.
 The host remembers them by the cell's directory, and takes what is left there for the cell only once a VM goes on from it, as after a crash.
@@ -631,7 +633,7 @@ These choices bind code identifiers too (types, protos, env vars, binaries), not
 - **fence**: being cut off by a later taking alone (a writer, a placement, a collector pass).
   An open cell stopped after a panic or a shred is **halted** (`cladefs_core::halt`).
 - **lease**: only the collector's; writers have none since TASK-407.
-- **durable**: names no level; name the guarantee (**Ordered**, **Wal**, **Local** or **Uploaded**), in code too (`COMMIT_UPLOADED`, the `local_lag` stats, the trace's `cladefs.level`).
+- **durable**: names no level; name the guarantee (**Ordered**, **Wal** or **Uploaded**), in code too (`COMMIT_UPLOADED`, the trace's `cladefs.level`).
 - **blob**: retired; an extent is never a blob, nor a bucket's object.
 - **cache**: the extent cache, the part cache, the cell page cache, the host's page cache.
   Name it, including in configuration (`[disk].part_cache`, `[disk].cache_cap`).

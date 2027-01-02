@@ -51,7 +51,7 @@ Four abstractions carry the whole design ([docs/glossary.md](docs/glossary.md) d
 - **Version:** a named read-only state of a cell in its past, made by a single local commit on the cell's writer and uploaded in the background.
 - **Fork:** a new cell that shares its parent's extents without copying them.
   Other hosts can fork the same version once it is uploaded.
-  A fork can also be [ephemeral](docs/operating.md#ephemeral-cells-suspendresume-and-peer-migration).
+  A fork can also be [ephemeral](docs/operating.md#ephemeral-cells).
 
 ## How it works
 

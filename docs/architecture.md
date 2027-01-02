@@ -18,7 +18,7 @@ VM process      Firecracker on Linux/KVM     libmachine on macOS/HVF
                        │
 cladefsd        disk image (BlockDevice), open cell, shared extent cache
                        │
-host disk       cell directories, part cache, Peer WAL replicas
+host disk       the daemon's boot directory (cells' files, Peer WAL replicas), part cache
                        │ asynchronous upload for bucket-backed cells
 home bucket     segments, cell state, versions and writer fencing
 ```
@@ -42,14 +42,14 @@ The design follows from that:
 - **No host is waited for.**
   The bucket's records say who may write a cell, and any host can take it from there with a greater fencing token.
 - **The host's disk is a staging area and a cache.**
-  A commit there alone is safe from a crash of the daemon, not from the loss of the host.
-  What must survive that goes to a backup peer (Wal) or the bucket.
+  Only the daemon that wrote it can make sense of it, as a cell's state is in that daemon's memory alone.
+  What must survive the daemon goes to a backup peer (Wal) or the bucket.
 - **A host ends by moving its VMs, not by stopping them.**
   Host migration is the ordinary path, and `cladefsd`'s drain only cleans up after it.
 - **What must be remembered across hosts is the control plane's:** fencing tokens, hand-over plans, and which hosts are gone.
 
-A **fixed host**, which keeps its disk between daemons, adds recovery from that disk.
-Nothing in production relies on it but the restart of a crashed `cladefsd` in the same pod.
+So a `cladefsd` that starts again is a new host, in the same pod, on the same node or on a **fixed host** that keeps its disk.
+It uses the part cache it finds there, and deletes the rest.
 See [Production: a host is a pod](operating.md#production-a-host-is-a-pod).
 
 ## Following a disk write
@@ -113,13 +113,12 @@ They do not request upload, even when issued during guest `sync` or unmount.
 
 - **Ordered** is the default.
   On Linux the daemon can reply once it has copied the dirty bytes into its ordered queue, before the block device flushes.
-  A daemon crash can lose the last acknowledged writes, and the loss of the host all those not uploaded.
-  Background work makes them durable in the cell's directory, for a daemon restarted on the same disk, and uploads them.
+  A daemon crash, or the loss of the host, loses all those not uploaded.
+  Background work writes them to the cell's files and uploads them.
 - **Wal** replicates commits to a remote backup peer (`Peer WAL`) and records that peer in the bucket's taking record while uploads lag.
-  A replacement host fences and reads the tail from the backup peer before clearing it.
+  A replacement host, or the same host's next daemon, fences and reads the tail from the backup peer before clearing it.
   Upload proceeds in the background.
 
-**Local** describes data synced on the host, whose disk ends with it.
 **Uploaded** means the bucket acknowledged the commit.
 To move a version to another host, make the version and wait for `SyncCell` on its source cell.
 This covers cell commits as of the call.
@@ -162,12 +161,13 @@ See [why an upgrade requires a drain](operating.md#why-a-drain).
 
 An ephemeral cell keeps its changes on one host.
 It can inherit a bucket version, held by its `<child>head` record (`ephemeral_owner`) and one permanent `<parent>refs/<at>/<child>` reference, or start without a parent.
-Its closed segments stay local and it has no uploader or versions of its own.
+Its closed segments stay on the host and it has no uploader or versions of its own.
+It belongs to one VM: it moves with that VM, and once the VM has ended it can only be deleted.
 Its record names the daemon that has it by that daemon's [boot ID](glossary.md), its incarnation, which each start makes anew.
-So ephemeral cells end with their host's daemon, a crash and restart on the same disk included, unless handed over first.
+So it ends with its daemon, a crash and restart on the same disk included, unless handed over first.
 `DecommissionHost` writes a tombstone for a lost incarnation so the collector can abandon its cells.
 
 For a live hand-over, the target copies segments while the guest runs.
-Then the source closes the cell and offers it, the target stages a whole copy of it, synced, and moves the cell with one conditional write of its record, which names the host and the one local directory (`<CELL>.<COPY>`) that is the cell.
-The [hand-over model](../crates/spec_models/src/handover.rs) checks this against crashes, power losses, late writes, aborts and decommissioned hosts, and the [VM move model](../crates/spec_models/src/vm_move.rs) what a manager does with several cells.
-See [ephemeral migration](operating.md#ephemeral-cells-suspendresume-and-peer-migration) and [bucket-backed migration](operating.md#live-migration-of-bucket-backed-cells).
+Then the source offers the cell, the target gets the rest of its files and its index, and moves the cell with one conditional write of its record, which names the host and the one copy (`<CELL>.<COPY>`) that is the cell.
+The [hand-over model](../crates/spec_models/src/handover.rs) checks this against crashes, late writes, aborts and decommissioned hosts, and the [VM move model](../crates/spec_models/src/vm_move.rs) what a manager does with several cells.
+See [ephemeral migration](operating.md#peer-live-migration-of-ephemeral-cells) and [bucket-backed migration](operating.md#live-migration-of-bucket-backed-cells).
