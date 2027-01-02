@@ -305,6 +305,12 @@ impl LiveCell {
         }
     }
 
+    /// Takes back what its last user changed and never committed, for the next, which finds the cell
+    /// as of its last commit ([`LocalCell::take_back_uncommitted`]).
+    pub async fn take_back_uncommitted(&self) -> Result<()> {
+        self.local.take_back_uncommitted().await.map_err(errno)
+    }
+
     /// cladefs: fails (`EIO`) if the cell closed without commits before, and its VM doesn't have it
     /// yet ([`LiveCell::goes_on_without_lost`]): what works on the cell for another, through this
     /// opening, would take what is left of it for the cell.

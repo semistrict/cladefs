@@ -37,8 +37,9 @@ const STAYS_MOST: Duration = Duration::from_secs(3);
 
 /// The cell at `path`, which `hold` holds, in memory: as it is there, or brought there by `bring`,
 /// given how the daemon opens a cell for itself, in a task of the daemon's, which goes on to its end
-/// should the caller give up. One there that is of no use any more, as another host took the cell
-/// from it, is closed first.
+/// should the caller give up. One there is given as of its last commit, as who had it may have gone
+/// between a change and its commit, as a VM does that crashes. One there that is of no use any more,
+/// as another host took the cell from it, is closed first.
 pub(super) async fn in_memory<F>(
     daemon: &Arc<Daemon>,
     hold: &Arc<Hold>,
@@ -49,6 +50,7 @@ where
     F: Future<Output = Result<Arc<LiveCell>, cladefs_core::Error>> + Send + 'static,
 {
     if let Some(live) = hold.cell().filter(|live| live.is_usable()) {
+        live.take_back_uncommitted().await?;
         return Ok(live);
     }
     let opening = here(daemon, options_for(daemon, path)?);
