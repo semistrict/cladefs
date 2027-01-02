@@ -22,7 +22,6 @@ not (
     | (package(cladefs_core) & test(/^bucket::write_budgets::/))
     | binary_id(local_cell::crash)
     | binary_id(cladefs::fdisk_shadow_fuzz)
-    | binary_id(cladefs::migration)
     | (package(bucket_cell) & (
         test(=object_bucket::tests::gcs_buckets_conform)))
     | (package(cladefs_core) & (

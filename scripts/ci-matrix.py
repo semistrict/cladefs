@@ -21,7 +21,9 @@ On `pull_request`, PR feedback stays fast and avoids runner queue starvation acr
 - FUSE is dropped from PR CI (`fuse3` is not installed and FUSE tests are excluded from PR `unit`
   runs; `cladefsd` pure-Rust FUSE unit tests still run in `workspace` on `push: main`, and root
   FUSE disk tests run via `scripts/test-fuse-disks.sh`).
-- `object-stores`, `soak`, `fuzz`, and `RPC latency` are skipped on PRs
+- `object-stores` (3m) runs on PRs that change what its tests build of the daemon, or its scripts:
+  a daemon change broke one of its KMS tests on main, unseen for four days (#428).
+- `soak`, `fuzz`, and `RPC latency` are skipped on PRs
   and run post-merge on `push: main` / nightly (`hunt.yml` also runs `soak` 30m/night).
   `musl-release` runs on nightly (`schedule`), `workflow_dispatch`, and `release.yml`.
 - Rust PRs run one warm Bazel `unit` job (remaining tests, FUSE and RPC latency excluded), one unified Bazel
@@ -142,6 +144,13 @@ PATTERNS = {
     ),
     "firecracker_series": re.compile(
         r"^(vendor/firecracker($|\.(base|rewrites)$)|scripts/firecracker-series-check\.sh$)"
+    ),
+    # The tests against real object stores and KMSes, which no other job of a PR runs.
+    "object_stores": re.compile(
+        r"^(crates/(extent_keys|bucket_cell|local_cell|cladefs_core|cladefsd|cladefs)/|"
+        r"scripts/test-(rustfs|azurite|local-kms|openbao)\.sh$|"
+        r"scripts/lib/(containers|openbao|rustfs|test-kms)\.sh$|"
+        rf"{BAZEL_CORE}|{RUST_CORE}|{CI_SELF})"
     ),
     # What goes into a fused guest: gpl/ (its submodules' pointers too), and the rules, toolchain
     # pins and configs that build it. Each --config=unkernel-* compiles the module and its host
@@ -347,7 +356,7 @@ def compute(event, files, *, firecracker_moved=False, macos_compile=False):
     return {
         "linux": linux,
         "macos": macos,
-        "run_object_stores": full,
+        "run_object_stores": want("object_stores"),
         "run_soak": full,
         "run_musl_release": event in WHOLE_TREE_EVENTS,
         "run_firecracker_lock": want("firecracker_lock"),
