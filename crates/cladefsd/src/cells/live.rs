@@ -129,7 +129,7 @@ pub(super) async fn work_on(
 
 /// The cell at `path`, which `hold` holds, in memory, for an offer of it to another host: brought there
 /// if its bucket may lack commits it has here, as it does any of an `ephemeral` cell's. None if all it
-/// has is in its bucket, and it isn't in memory.
+/// has is in its bucket, and it isn't in memory. Not one that lost commits, as [`work_on`] says.
 pub(crate) async fn to_offer(
     daemon: &Arc<Daemon>,
     path: &Path,
@@ -143,7 +143,9 @@ pub(crate) async fn to_offer(
         }
     }
     let bring = |opening: Opening, path: PathBuf| async move { opening.open_live(&path).await };
-    in_memory(daemon, hold, path, bring).await.map(Some)
+    let live = in_memory(daemon, hold, path, bring).await?;
+    live.check_gone_on()?;
+    Ok(Some(live))
 }
 
 /// Has `live`, the cell that `hold` holds, which was offered to another host, go on as it is, offered no

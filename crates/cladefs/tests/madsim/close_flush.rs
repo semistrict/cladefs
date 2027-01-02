@@ -441,6 +441,7 @@ async fn a_vm_finds_its_cell_as_of_the_last_commit_of_the_one_before() {
         guest.write(extent(3), 0, &block_of(1, 3)).await.unwrap();
         guest.write(extent(4), 0, &block_of(1, 4)).await.unwrap();
         guest.free(extent(4)).await.unwrap();
+        guest.close();
     });
     crashed.await.unwrap();
     let next = host.spawn(async move {
