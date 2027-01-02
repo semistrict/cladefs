@@ -361,7 +361,7 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
   uploads.rs written.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/wal.rs peer_wal_writer_crash_recovers_acked_tail_from_backup_peer
   cell/takeover.rs peer_wal/mod.rs peer_wal/outbox.rs peer_wal/record.rs peer_wal/recovery.rs
-  peer_wal/replicator.rs
+  peer_wal/replicator.rs upload/encrypted/on_a_peer.rs
 
 crate machine_net production
 fuzz //crates/machine_net:machine_net_test machine_net/src/fuzz.rs harness_survives_mutated_and_random_inputs
