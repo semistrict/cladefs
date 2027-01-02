@@ -496,8 +496,9 @@ A host's disk that refuses writes, full (`ENOSPC`) or failing (`EIO`), ends noth
 - **Making a version** of a cell with a commit half made on such a disk fails with `EBUSY` until that commit is made.
 - **Uploads** go on once the disk does.
   A disk failing with `EIO` for more than about a second has what waits for an upload (`SyncCell`, a drain, a commit past its lag) fail with `EIO`; ask again once it works.
-  One that refuses only the reads of what is to be uploaded has them fail after about a minute, and `cladefsd` logs `local EIO reading upload body` with the object's key.
-  It goes on trying for as long as the cell is open, and nothing committed after what can't be read is uploaded meanwhile; closing the cell gives up on it after about a minute at most, and its commits stay on the disk.
+  One that fails only the reads of what is to be uploaded has them fail after a minute or more, each time it fails one again, and `cladefsd` logs `reading upload body for` with the object's key.
+  It goes on trying for as long as the cell is open, and the bucket acknowledges no commit from the one that can't be read on.
+  Closing the cell tries for about a minute, or longer if other uploads hold the memory for them, and then gives up: its commits stay on the disk.
   On a full disk they wait, as uploads are what makes room.
   A disk that refuses the record of an upload alone holds nothing up at first; past 1024 segments uploaded and not recorded so, uploads wait for it.
 
